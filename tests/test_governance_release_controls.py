@@ -54,7 +54,7 @@ def test_main_ruleset_requires_independent_review_checks_and_dco() -> None:
     assert pull_request["dismiss_stale_reviews_on_push"] is True
     assert pull_request["required_review_thread_resolution"] is True
     checks = {item["context"] for item in next(rule for rule in rules["rules"] if rule["type"] == "required_status_checks")["parameters"]["required_status_checks"]}
-    assert {"test", "pip-audit", "quickstart", "delegation-walkthrough", "proof-pack", "Ledger proof (depth)"} <= checks
+    assert {"test", "pip-audit", "quickstart", "delegation-walkthrough", "proof-pack", "Ledger proof (depth)", "conformance", "Analyze (python)", "Analyze (go)", "Analyze (javascript-typescript)"} <= checks
 
 
 def test_release_tag_ruleset_prevents_tag_rewrite_or_deletion() -> None:
