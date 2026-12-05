@@ -22,6 +22,7 @@ def test_codeql_covers_every_maintained_implementation_language() -> None:
     workflow = (ROOT / ".github/workflows/codeql.yml").read_text()
     for language in ("python", "go", "javascript-typescript"):
         assert language in workflow
+    assert "language: javascript-typescript\n            build-mode: none" in workflow
     assert "${{ matrix.language }}" in workflow
 
 
