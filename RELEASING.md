@@ -1,15 +1,19 @@
 # Releasing ADAE
 
-<!-- coderabbit-ai-generated:v1 -->
+Pushing a version tag starts the [GitHub Release workflow](.github/workflows/release.yml). It builds the wheel and source distribution, generates a CycloneDX SBOM, attests build provenance, signs the artifacts with Sigstore, and publishes them to [GitHub Releases](https://github.com/shshhsdans-alt/ADAE/releases). PyPI publishing is disabled.
 
-<!-- coderabbit-ai-generated-section:v1:a145fda9021cf97b38c067a302d2330ae40cd6b0ce6228dbb48801ff4b25e581 -->
+## One-time repository controls
 
-Pushing a version tag starts the [GitHub Release workflow](.github/workflows/release.yml). It builds the wheel and source distribution, generates a CycloneDX SBOM, attests and signs the artifacts, then publishes them to [GitHub Releases](https://github.com/shshhsdans-alt/ADAE/releases). PyPI publishing is disabled.
+After the governance hardening pull request is merged, run `scripts/apply_github_governance.sh` from a clean, up-to-date `main` checkout while authenticated with GitHub CLI as a repository administrator. The script configures the main-branch ruleset, independent review and CI requirements, DCO enforcement, protected version tags, and GitHub immutable releases. It performs read-after-write checks and exits non-zero if any requested setting is not active.
+
+The resulting branch ruleset requires one approval by someone other than the pull-request author, approval of the most recent push by someone else, resolved review threads, strict required checks, CodeQL results, and DCO sign-off trailers. It has no integration or user bypass actors. Add a second maintainer/team to `.github/CODEOWNERS` once formally designated; until then the independent-approval rule still applies without requiring the sole owner to approve their own changes.
+
+GitHub immutable-release mode applies to releases created after it is enabled; it does not retroactively make existing releases immutable. See [GitHub's immutable release documentation](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes).
 
 ## Cut a release
 
-1. Verify that the target commit is on `main` and that CI, including `pip-audit`, passed.
-2. Confirm the tag matches the package version in `pyproject.toml`. For the 0.21.2 alpha candidate, run:
+1. Verify that the target commit is on `main` and that the required CI checks, CodeQL scans, Python dependency audit and Go vulnerability analysis have passed.
+2. Configure a GPG or SSH signing key that GitHub recognizes for the account. Create an **annotated, cryptographically signed** tag that exactly matches the package version. For the 0.21.2 alpha candidate:
 
    ```bash
    git fetch origin main
@@ -17,11 +21,10 @@ Pushing a version tag starts the [GitHub Release workflow](.github/workflows/rel
    git push origin refs/tags/v0.21.2a1
    ```
 
-   Configure a trusted Git signing key before tagging. Versions with an alpha, beta or release candidate suffix publish as GitHub prereleases without replacing the latest stable release. Publish a new version for corrections to an already signed release.
+   GitHub must report the tag object's signature as verified with reason `valid`. The release workflow rejects lightweight tags, unverified or invalid signatures, tags that do not point directly to the triggering commit, and commits that are not ancestors of `main`. Do not rewrite or delete a published version tag; issue a new version for corrections.
 
-3. The repository administrator should enable immutable releases and protect version tags against unauthorized creation, updates and deletion. Confirm that the release remains bound to the intended tag and commit.
-4. Check the Release workflow and confirm that the wheel, sdist, SBOM, and Sigstore bundles are attached to the GitHub release. Add release notes for security fixes and breaking changes.
-5. Run the artifact checks below before announcing the release.
+3. Confirm the Release workflow succeeds and that the wheel, sdist, SBOM, Sigstore bundles, and GitHub build-provenance attestations are attached to the release. Versions with an alpha, beta or release-candidate suffix publish as GitHub prereleases without replacing the latest stable release.
+4. Verify the release assets before announcing the release.
 
 ## Verify a release
 
@@ -43,7 +46,7 @@ for file in *.whl *.tar.gz sbom.cdx.json; do
 done
 ```
 
-On Python 3.11 or later, install the verified wheel in a virtual environment with `python -m pip install ./*.whl`. For the production host, use the wheel's `host` extra and follow the [host configuration guide](docs/production-host-integration-v1.md).
+Install the verified wheel in a virtual environment with `python -m pip install ./*.whl`. For the production host, use the wheel's `host` extra and follow the [host configuration guide](docs/production-host-integration-v1.md).
 
 ## Future PyPI Trusted Publishing
 
@@ -57,6 +60,4 @@ Before adding PyPI publishing back to the workflow, configure the GitHub environ
 | Workflow filename | `release.yml` |
 | Environment name | `pypi` |
 
-Use short-lived OIDC credentials when restoring the publishing job. Protect version tags from unintended creation, updates, and deletion using a tag ruleset.
-
-<!-- /coderabbit-ai-generated:v1 -->
+Use short-lived OIDC credentials when restoring the publishing job. Protect version tags from unintended updates and deletion using the repository tag ruleset.

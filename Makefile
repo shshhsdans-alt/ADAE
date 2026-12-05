@@ -34,7 +34,7 @@ clean: ## Stop containers and delete the database volume
 	$(COMPOSE) down -v
 
 install: ## Install the package with test tools into the current Python environment
-	$(PYTHON) -m pip install -e ".[test]" "ruff==0.17.6" "jsonschema==4.26.0"
+	$(PYTHON) -m pip install -e ".[test,spire,host]" "ruff==0.17.6" "jsonschema==4.26.0"
 
 lint: ## Ruff + compile check
 	ruff check src tests conformance scripts tools

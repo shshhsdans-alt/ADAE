@@ -40,7 +40,7 @@ Machine-readable evidence: `docs/benchmark-evidence/2026-12-01/postgres-pitr-dri
 
 ## Reproduce
 
-Requirements: Docker, Python 3.11+, and the project dependencies (`psycopg` and `cryptography`). No AWS, cloud, database-vendor or third-party account is needed.
+Requirements: Docker, Python 3.11.4+, and the project dependencies (`psycopg` and `cryptography`). No AWS, cloud, database-vendor or third-party account is needed.
 
 ```bash
 python scripts/run_postgres_pitr_drill.py \
