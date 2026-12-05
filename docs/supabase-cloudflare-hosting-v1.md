@@ -54,7 +54,7 @@ Restrict the Access application to approved customer identities. Configure WAF a
 
 ## What remains deployment-specific
 
-The Python service still needs a host capable of running Python 3.11+ and the MCP SDK, a trusted SPIRE JWT-SVID source, customer-approved execution adapters, secrets, and a private network path to Supabase. A Cloudflare Worker does not run this Python ASGI service. No hosting platform, Supabase project, Cloudflare Worker, Access application, DNS record, secret, or customer integration was created in this code-only milestone.
+The Python service still needs a host capable of running Python 3.11.4+ and the MCP SDK, a trusted SPIRE JWT-SVID source, customer-approved execution adapters, secrets, and a private network path to Supabase. A Cloudflare Worker does not run this Python ASGI service. No hosting platform, Supabase project, Cloudflare Worker, Access application, DNS record, secret, or customer integration was created in this code-only milestone.
 
 ## Python service host
 

@@ -1,0 +1,127 @@
+{
+  "schema_version": "1.0",
+  "repository": "shshhsdans-alt/New-project-",
+  "branch": "milestone/audit-hardening-v1",
+  "commit": "5ec93a21b4942fd8a189a698b6568b8e473d6d40e7648ef6091600f8cb6ed758",
+  "audit_timestamp": "2026-12-02T01:52:00Z",
+  "verification_status": "github_ci_run_161_passed",
+  "severity_counts": {
+    "critical": 0,
+    "high": 3,
+    "medium": 2,
+    "low": 0,
+    "info": 5
+  },
+  "findings": [
+    {
+      "id": "ADAE-001",
+      "severity": "high",
+      "status": "remediated_in_branch_pending_full_ci",
+      "component": "Python cryptography dependency and X.509/SPIFFE verification",
+      "evidence": "Base constraint cryptography>=45,<47 admitted advisory-affected releases; branch constraint is cryptography>=50.0.2,<51; resolved 50.0.2; 46 focused crypto/certificate tests passed.",
+      "remediation": "Require patched cryptography 50.0.2 line and validate in full CI.",
+      "residual_risk": "Full CI resolution and future advisory monitoring remain required."
+    },
+    {
+      "id": "ADAE-002",
+      "severity": "medium",
+      "status": "remediated_in_branch_pending_github_ci",
+      "component": "GitHub Actions Node/Wrangler toolchain",
+      "evidence": "CI previously used Node 20 while Wrangler 4.170.0 requires Node >=22.12.0; branch pins Node 22.23.5 and npm 11.6.4 with a lockfile and npm ci.",
+      "remediation": "Use .node-version, pinned npm, package-lock v3, and clean npm ci.",
+      "residual_risk": "Actual GitHub runner execution remains pending."
+    },
+    {
+      "id": "ADAE-003",
+      "severity": "high",
+      "status": "remediated_in_branch_pending_ci",
+      "component": "Cloudflare Worker transitive ws dependency",
+      "evidence": "Initial npm audit resolved ws 8.21.0 in GHSA-37g9-w4hg-h9qr affected range; override resolves 8.23.1; npm audit now reports zero vulnerabilities.",
+      "remediation": "Narrow ws override to ^8.23.0 and lock resolved dependency tree.",
+      "residual_risk": "Revalidate override against future Cloudflare dependency updates."
+    },
+    {
+      "id": "ADAE-004",
+      "severity": "info",
+      "status": "validated_false_positive_for_12_rls_claims",
+      "component": "VisionEdge static RLS scan versus live PostgreSQL catalog",
+      "evidence": "Scanner claimed 12 tables lacked RLS; live catalog and PostgreSQL 17 bootstrap confirm all 33 of 33 public ADAE tables have RLS enabled.",
+      "remediation": "Keep catalog-backed tests; do not apply generic user_id policies to system tables; triage remaining 18 scanner findings.",
+      "residual_risk": "Remaining scanner findings are not fully triaged."
+    },
+    {
+      "id": "ADAE-005",
+      "severity": "info",
+      "status": "workload_gated",
+      "component": "PostgreSQL foreign-key indexes",
+      "evidence": "15 advisor FK findings recorded with ordered columns and read-only index-prefix comparison in docs/security/index-review.md.",
+      "remediation": "Collect representative workload and before/after EXPLAIN (ANALYZE, BUFFERS) before adding indexes.",
+      "residual_risk": "Potential performance degradation as production data grows."
+    },
+    {
+      "id": "ADAE-006",
+      "severity": "info",
+      "status": "retained_pending_workload_review",
+      "component": "PostgreSQL unused indexes",
+      "evidence": "37 unused-index advisor observations enumerated in docs/security/index-review.md.",
+      "remediation": "Retain all indexes until representative workload and write/storage impact are measured.",
+      "residual_risk": "Potential write/storage overhead remains."
+    },
+    {
+      "id": "ADAE-007",
+      "severity": "info",
+      "status": "known_history_duplication_no_runtime_defect_proven",
+      "component": "Supabase migration history",
+      "evidence": "Two hosted atomic-revocation revisions contain byte-identical SQL and are explicitly mapped by migration mirror tests.",
+      "remediation": "Preserve hosted history and explicit source mapping; do not rewrite applied migrations.",
+      "residual_risk": "Migration tooling must preserve duplicate hosted revision mapping."
+    },
+    {
+      "id": "ADAE-008",
+      "severity": "medium",
+      "status": "open_assurance_gap",
+      "component": "Independent security review and full verification",
+      "evidence": "Full PR A matrix and fresh final review pending; 18 additional static scanner findings not fully triaged; no independent penetration test completed.",
+      "remediation": "Complete PR A CI and final review, then build PR B assurance suite and commission independent penetration testing.",
+      "residual_risk": "Unknown defects and untested paths remain."
+    },
+    {
+      "id": "ADAE-009",
+      "severity": "info",
+      "status": "current_objects_postgres_owned_latent_platform_owner_risk",
+      "component": "Supabase supabase_admin default ACLs and ADAE object ownership",
+      "evidence": "Live catalog: all 33 ADAE tables and 37 functions are postgres-owned; postgres defaults are restricted; supabase_admin defaults grant API/runtime privileges to future objects; anon/authenticated have public USAGE but not CREATE.",
+      "remediation": "Keep ADAE objects postgres-owned and assert owner plus effective default ACLs in the PostgreSQL 17 bootstrap suite.",
+      "residual_risk": "Future objects created under another owner may inherit broader grants unless explicitly hardened."
+    },
+    {
+      "id": "ADAE-010",
+      "severity": "high",
+      "status": "remediated_in_branch_pending_github_ci",
+      "component": "Python setuptools build/CI toolchain",
+      "evidence": "Clean Python 3.11 venv initially contained setuptools 66.1.1 with seven known advisories; branch pins pip 26.3 and setuptools 84.2.1 and audits the full 81-package frozen installed environment.",
+      "remediation": "Upgrade and pin build tooling, freeze installed extras, and run strict pip-audit over the full requirements inventory.",
+      "residual_risk": "Future runner image/toolchain changes require a renewed audit and patched minimum."
+    }
+  ],
+  "limitations": [
+    "This is an interim engineering audit, not certification or independent penetration testing.",
+    "No claim of 100 percent security or absence of vulnerabilities is made.",
+    "Production Supabase and Cloudflare resources were not changed.",
+    "Local PostgreSQL 17 bootstrap does not reproduce every hosted Supabase platform setting.",
+    "Index recommendations remain workload-gated; no production index DDL was applied.",
+    "Remaining 18 VisionEdge findings are not fully reconciled.",
+    "Supabase supabase_admin has broader future-object default ACLs than postgres; current ADAE objects are all postgres-owned, enforced by the local bootstrap contract.",
+    "Python base build tooling was found vulnerable before the CI upgrade; branch now pins pip 26.3 and setuptools 84.2.1 and audits the full installed dependency freeze.",
+    "GitHub Actions run #161 passed and uploaded an inspectable dependency/SBOM evidence artifact; this does not replace independent penetration testing."
+  ],
+  "github_actions": {
+    "run_id": 46792739375,
+    "run_number": 161,
+    "conclusion": "success",
+    "verified_head_sha": "fe7f9edbf47bb7672d67264eae7664607b4d59848f35d488b5f89add7bd4a124",
+    "artifact_id": 15562820775,
+    "artifact_sha256": "f15b48b5df747e78c0c848adf8dadbd0f069785d0288187113dbd0fa9e6f9c1b",
+    "artifact_expires_at": "2026-12-16T02:10:42Z"
+  }
+}

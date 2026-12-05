@@ -29,3 +29,9 @@
 ## Sign-off
 
 - [ ] Every commit is signed off (`git commit -s`) under the [Developer Certificate of Origin](https://developercertificate.org/). See `CONTRIBUTING.md`.
+
+
+## Contributor sign-off
+
+- [ ] Every commit includes a `Signed-off-by` line (`git commit -s`).
+- [ ] The final squash/rebase commit retains a DCO sign-off.

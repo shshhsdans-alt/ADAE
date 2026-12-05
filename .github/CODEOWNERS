@@ -1,4 +1,6 @@
 # Default owner for everything in the repository.
+# Main branch governance independently requires one non-author approval; add a second
+# CODEOWNERS maintainer/team when one is formally designated.
 * @shshhsdans-alt
 
 # Security-sensitive areas (listed explicitly so future co-maintainers can be added per area).

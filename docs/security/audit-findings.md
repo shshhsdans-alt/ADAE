@@ -1,172 +1,106 @@
-# ADAE security audit findings — PR A working report
+# ADAE security and governance assurance status
 
-**Repository:** `shshhsdans-alt/New-project-`
-**Audit branch:** `milestone/audit-hardening-v1`
-**Base:** PR #9 head `5c007e8d6b53845b40b2bfc8e7ba807484f4fa1cc39ad7ce082d2a0a819c5e0e`
-**Verified source commit:** `5ec93a21b4942fd8a189a698b6568b8e473d6d40e7648ef6091600f8cb6ed758`  
-**GitHub Actions:** run #161 (`46792739375`) completed successfully on branch head `fe7f9edbf47bb7672d67264eae7664607b4d59848f35d488b5f89add7bd4a124`.
-**Date:** 2026-12-02
-**Mode:** source review, read-only live Supabase catalog inspection, and isolated local tests. No production DDL, deployment, merge, or data write was performed.
+**Repository:** `shshhsdans-alt/ADAE`
+**Audited baseline:** `main` at `55ab0254814939a57966aab7566a859345de94b56be3c1a2b7e75623d569ff3b`
+**Audit date:** 2026-12-05
+**Mode:** Repository-wide source, workflow, dependency, release-artifact, tag, and governance audit; local verification in an isolated environment. No production deployment or remote repository settings were changed by the audit.
 
 ## Executive status
 
-PR A has closed two confirmed defects in this branch: the cryptography dependency range and the Wrangler/Node CI mismatch. It also adds regression checks for the dependency floor, Worker lockfile/runtime, PostgreSQL 17 CI service, schema CREATE grants, and effective default ACLs. Focused tests and a disposable PostgreSQL 17 bootstrap are passing. The full project test matrix and CI artifact upload have not yet been completed, so this is an interim report—not a release approval or a claim that ADAE is secure against all attacks.
+The current `main` baseline has broad automated conformance and security coverage, and the latest observed CI, conformance, CodeQL, and Scorecard runs succeeded. This audit nevertheless found governance and release-control gaps that are important before external security-engineer review: branch protection did not require independent pull-request approval, the active ruleset allowed three integration bypass actors, DCO sign-off was described but not enforced, and the published version tags were unsigned while releases were mutable.
 
-## Findings
+The companion hardening branch addresses repository-controlled parts of these findings and includes an administrator-run script for GitHub-hosted settings. These changes are **not active on `main` until the pull request is independently reviewed and merged and the admin script is run**. The existing historical release tags are not rewritten; future release tags will be verified and protected.
 
-### ADAE-001 — Cryptography manifest admitted vulnerable versions
+## Findings and remediation
+
+### ADAE-GOV-01 — Main branch did not require independent review
 
 - **Severity:** High
-- **Component:** Python runtime dependency / X.509 and SPIFFE verification
-- **Evidence:** Base `pyproject.toml` declared `cryptography>=45,<47`; the range allowed versions covered by multiple published advisories. The project contains X.509/SPIFFE certificate verification code. The new test failed against the old constraint and the sandbox's initial installed cryptography 38.0.4.
-- **Exploit preconditions:** A deployment resolves an affected cryptography version and processes attacker-controlled certificate or key material along a vulnerable path.
-- **Impact:** Depending on the specific advisory and affected path, denial of service or other cryptographic verification weakness.
-- **Remediation:** Branch now requires `cryptography>=50.0.2,<51`. Resolved 50.0.2 in the isolated Python 3.11 sandbox.
-- **Verification:** Dependency-policy tests pass; 46 focused signing, X.509, CRL, TLS rotation, and SPIFFE tests pass. `pip-audit . --strict` reports no known vulnerabilities for the project dependency graph.
-- **Status:** Remediated in branch; awaiting full CI and review.
-- **Residual risk:** Full compatibility and dependency resolution must be confirmed in GitHub CI; transitive runtime risk can change as advisories are published.
+- **Baseline evidence:** The active main ruleset required the `test` status and CodeQL thresholds, but did not require a pull-request approval or resolved review threads. Three integration bypass actors were configured with `always` bypass.
+- **Impact:** A change could reach `main` without an independent reviewer, and configured integrations could bypass the ruleset.
+- **Remediation in hardening branch:** `.github/rulesets/main-branch.json` requires a pull request, one approval from a non-author, approval of the latest push by someone other than the pusher, stale-review dismissal, review-thread resolution, strict CI statuses, CodeQL and DCO sign-off. The bypass actor list is empty. `scripts/apply_github_governance.sh` updates the active ruleset after merge.
+- **Status:** Prepared in branch; awaiting independent PR review, merge, and administrator application.
+- **Residual risk:** At least one additional collaborator/reviewer must be available to approve changes. The current CODEOWNERS file has one owner; code-owner approval is not required until a second owner/team is designated.
 
-### ADAE-002 — GitHub Actions used Node 20 with Wrangler requiring Node 22.12+
+### ADAE-REL-01 — Release tag signatures and release immutability were not enforced
+
+- **Severity:** High
+- **Baseline evidence:** Both published stable release tags were annotated but not cryptographically signed. GitHub release metadata reported `immutable=false`. The workflow's `gh release create --verify-tag` checked tag presence, not the tag's cryptographic signature.
+- **Impact:** A tag or release could be changed after reviewers had validated its contents, weakening artifact-to-source integrity.
+- **Remediation in hardening branch:** The release workflow requires an annotated tag, GitHub signature verification with reason `valid`, a direct commit target equal to the triggering SHA, and ancestry from `main`. `.github/rulesets/release-tags.json` prevents updating or deleting `v*` tags. The admin script enables immutable releases.
+- **Status:** Workflow and policy prepared in branch; tag ruleset and immutable-release setting await administrator application.
+- **Residual risk:** GitHub immutable-release mode affects future releases only. Existing releases remain historical mutable releases with unsigned tags; do not present them as retroactively signed or immutable. Use a new version for any corrected release.
+
+### ADAE-GOV-02 — DCO policy was documented but not enforced
 
 - **Severity:** Medium
-- **Component:** `.github/workflows/ci.yml` Worker deployment validation
-- **Evidence:** Failed CI log for run `46786040918` reported Wrangler 4.170.0 requires Node >=22.12.0 while the job used Node 20. The Wrangler validation step could not execute.
-- **Exploit preconditions:** CI runs the Worker build/deploy dry-run under the unsupported Node runtime.
-- **Impact:** Worker configuration validation is skipped by failure; this reduces confidence in the release gate but is not itself proof of a runtime protocol vulnerability.
-- **Remediation:** Branch pins `.node-version` to 22.23.5, pins npm 11.6.4 after reproducing an npm 10.9.9 lockfile resolver crash, commits npm lockfile v3, and uses `npm ci`.
-- **Verification:** Clean install, 15 Worker tests, Wrangler 4.170.0 dry-run, and npm audit all passed in the sandbox.
-- **Status:** Remediated in branch; awaiting GitHub CI.
-- **Residual risk:** CI runner action behavior and registry availability still need confirmation on the actual GitHub runner.
+- **Baseline evidence:** CONTRIBUTING required a sign-off in the final commit message, but the repository setting `web_commit_signoff_required` was false and no branch ruleset checked for the DCO trailer. In the earlier audit sample, 36 of 40 post-policy commits lacked `Signed-off-by`.
+- **Impact:** Contribution provenance and Developer Certificate of Origin attestation were inconsistent.
+- **Remediation in hardening branch:** Contributor docs and the pull-request template require `Signed-off-by` on every commit; the main ruleset checks for the trailer; the admin script enables GitHub web commit sign-off.
+- **Status:** Prepared in branch; enforcement awaits administrator application. Contributors must sign off their own commits; do not add another person's sign-off on their behalf.
+- **Residual risk:** A DCO trailer is a contribution attestation, not a cryptographic commit signature or a legal conclusion about liability.
 
-### ADAE-003 — Transitive `ws` dependency was vulnerable
+### ADAE-PKG-01 — Documented fresh install omitted SPIRE test dependencies
 
-- **Severity:** High
-- **Component:** Cloudflare Worker test/development dependency tree
-- **Evidence:** Initial `npm audit` found `ws` 8.21.0 in the resolved tree, within the published GHSA-37g9-w4hg-h9qr affected range (<8.23.0). npm audit reported four high findings through Miniflare/Wrangler/plugin dependency paths.
-- **Exploit preconditions:** The affected WebSocket dependency is exercised with attacker-controlled WebSocket ping/pong behavior in a reachable test/development runtime.
-- **Impact:** Memory-exhaustion denial of service in affected `ws` paths.
-- **Remediation:** Added a narrow package override `ws:^8.23.0`; the lockfile resolves 8.23.1.
-- **Verification:** Clean npm 11.6.4 install; `npm audit --audit-level=high` reports zero vulnerabilities; 15 Worker tests and Wrangler dry-run pass.
-- **Status:** Remediated in branch; awaiting CI.
-- **Residual risk:** The override should be re-evaluated when Cloudflare's dependency graph updates; compatibility is currently covered by the Worker suite, not an independent upstream compatibility certification.
+- **Severity:** Medium
+- **Baseline evidence:** `make install` installed only `.[test]` while SPIFFE Workload API tests import `grpc` from the `spire` extra and TLS host tests import `anycorn` from the `host` extra. A fresh documented install failed collection for those modules.
+- **Impact:** New contributors could not reproduce the complete test suite from the documented setup.
+- **Remediation in hardening branch:** `make install` now installs `.[test,spire,host]`, matching the SPIRE gRPC and ASGI host dependencies exercised by the complete test suite.
+- **Status:** Fixed in hardening branch; awaiting CI.
+- **Residual risk:** The minimum Python version is now aligned with the standard-library behavior used by the restore tests (see ADAE-PKG-02).
 
-### ADAE-004 — Static scanner reported missing RLS on 12 system tables
+### ADAE-PKG-02 — Python minimum version was too broad for archive-restore code
 
-- **Severity:** Informational (scanner disagreement)
-- **Component:** Supabase RLS configuration / static scanner accuracy
-- **Evidence:** VisionEdge's initial scan labeled 12 core tables as missing RLS. Read-only live PostgreSQL catalog inspection confirmed RLS enabled on all 33 of 33 public ADAE tables. The bootstrap security verifier independently reproduced the 33/33 result. The migrations enable RLS through dynamic/looped SQL, which the scanner's per-table migration parsing did not recognize.
-- **Exploit preconditions:** None established; the scanner's specific missing-RLS claim is contradicted by live catalog state.
-- **Impact:** Blindly applying scanner-suggested `user_id` policies to system tables could break the intended tenant/service model or introduce incorrect access semantics.
-- **Remediation:** Do not apply scanner-generated policies blindly. Keep the catalog-backed regression test and investigate each remaining scanner finding on its own evidence.
-- **Verification:** Live catalog and fresh PostgreSQL 17 bootstrap both confirm 33/33 RLS enabled; 32 client-facing policy sets plus the intentionally private TUS checkpoint table.
-- **Status:** The 12-table RLS claim is a validated false positive. The remaining 18 scanner findings were not fully triaged in this interim report.
-- **Residual risk:** Scanner coverage and all remaining findings require separate reconciliation before final sign-off.
+- **Severity:** Medium
+- **Baseline evidence:** The package advertised Python `>=3.11`; the `tarfile` data extraction filter used in PITR restore tests is available in Python 3.11.4 and later, while Python 3.11.0–3.11.3 could fail those tests.
+- **Impact:** The advertised minimum did not match the behavior required by the supported test/runtime path.
+- **Remediation in hardening branch:** Package metadata and contributor-facing setup documentation now require Python `>=3.11.4`.
+- **Status:** Fixed in hardening branch; awaiting CI.
 
-### ADAE-005 — Fifteen foreign-key index recommendations
+### ADAE-COV-01 — Static analysis did not cover all implementation languages
 
-- **Severity:** Informational / performance
-- **Component:** Supabase Postgres schema
-- **Evidence:** Supabase Performance Advisor reported 15 foreign keys without covering indexes. A read-only catalog comparison confirmed the ordered FK columns and absence of a valid index with the FK columns as the leading key prefix for each listed recommendation.
-- **Exploit preconditions:** Not a security exploit; impact depends on table growth, join/delete/update workload, and query plans.
-- **Impact:** Potentially slower joins and referenced-row delete/update checks as data volume grows.
-- **Remediation:** All 15 candidates are recorded in `docs/security/index-review.md` as `candidate_needs_workload`. No index was added because representative workload and before/after `EXPLAIN (ANALYZE, BUFFERS)` evidence are unavailable.
-- **Verification:** All 15 advisor findings are listed with table, FK columns, existing index coverage, and a workload-specific validation requirement.
-- **Status:** Dispositioned; workload-gated.
-- **Residual risk:** Performance degradation remains possible at production scale until measured workloads justify index changes.
+- **Severity:** Medium
+- **Baseline evidence:** CodeQL was configured for Python only, although ADAE also ships a Go verifier and a JavaScript/TypeScript Cloudflare Worker. Go module vulnerability analysis was not a CI gate.
+- **Impact:** Static-analysis coverage did not align with the full shipped code surface.
+- **Remediation in hardening branch:** CodeQL now analyzes Python, Go, and JavaScript/TypeScript. CI adds `govulncheck -test ./...` using the pinned Go toolchain and pinned scanner release.
+- **Status:** Fixed in workflow configuration in branch; awaiting GitHub Actions execution.
+- **Residual risk:** Static analyzers are not substitutes for code review, independent penetration testing, or runtime assurance.
 
-### ADAE-006 — Thirty-seven indexes reported unused
+## Evidence from the audited baseline
 
-- **Severity:** Informational / performance
-- **Component:** Supabase Postgres schema
-- **Evidence:** Supabase Performance Advisor reported 37 unused indexes. The project has little representative workload, so usage counters are not sufficient to infer these indexes are unnecessary.
-- **Exploit preconditions:** None established.
-- **Impact:** Retaining unnecessary indexes can add write/storage overhead; dropping a needed but infrequently used index can degrade revocation, recovery, cleanup, or administrative paths.
-- **Remediation:** All 37 are enumerated and retained in `docs/security/index-review.md`. No index drops are included.
-- **Verification:** All 37 advisor names are captured.
-- **Status:** Dispositioned; retain pending representative workload review.
-- **Residual risk:** Index set may contain unused write/storage overhead; removal requires measured workload and explicit review.
-
-### ADAE-007 — Duplicate hosted migration revision mapping
-
-- **Severity:** Informational / migration history hygiene
-- **Component:** Supabase migration history
-- **Evidence:** Two hosted revisions with the same logical atomic-revocation migration name have byte-identical SQL. The repository migration mirror test explicitly maps both hosted revisions to the same source SQL. The SQL is idempotent function/permission definition, not a table/trigger insert side effect.
-- **Exploit preconditions:** None established.
-- **Impact:** Confusing migration history and future migration bookkeeping.
-- **Remediation:** Preserve applied history; do not rewrite hosted revisions. Keep explicit mirror mapping.
-- **Verification:** Existing migration mirror test.
-- **Status:** Known history duplication; no runtime defect demonstrated.
-- **Residual risk:** Future tooling may need to preserve the duplicate mapping when comparing hosted history.
-
-### ADAE-010 — Base Python environment contained vulnerable setuptools build tooling
-
-- **Severity:** High (build/CI supply-chain exposure)
-- **Component:** Python packaging toolchain used to install/build ADAE
-- **Evidence:** A clean Python 3.11 virtual environment initially contained setuptools 66.1.1. The full installed-environment pip-audit found seven advisories affecting that one package, including path traversal and remote-code-execution conditions in package-index/build tooling. The project-only scan did not include bootstrap tooling, which exposed a coverage gap in the original CI audit command.
-- **Exploit preconditions:** An attacker can influence a package index/download or build input processed through the affected setuptools functionality in the CI/build environment.
-- **Impact:** Potential path traversal or code execution in the build environment; this is a build-chain risk, not evidence of a deployed ADAE runtime compromise.
-- **Remediation:** CI now pins `pip==26.3` and `setuptools==84.2.1`, freezes all installed dependencies after installing test/host/SPIRE extras and the scanner, excludes only ADAE's editable local package line, and audits that complete pinned requirements inventory with `pip-audit --strict`.
-- **Verification:** In a clean Python 3.11 venv, the frozen inventory contained 81 packages. After upgrading setuptools to 84.2.1, the strict requirements audit reported no known vulnerabilities and the CycloneDX SBOM contained 81 components.
-- **Status:** Remediated in branch; awaiting GitHub CI confirmation.
-- **Residual risk:** Future runner base-image and build-tool updates must keep this explicit floor or a newer patched version.
-
-### ADAE-009 — Supabase-admin has broader future-object default ACLs than the ADAE migration owner
-
-- **Severity:** Informational (latent ownership/configuration risk; no current ADAE exposure established)
-- **Component:** Supabase role ownership and default privileges
-- **Evidence:** Read-only live catalog inspection found all 33 ADAE tables/sequences and 37 ADAE functions are owned by `postgres`. The `postgres` role's public-schema default ACLs are restricted to `postgres`. The platform `supabase_admin` role has broader defaults that grant API/runtime roles privileges on future tables, sequences, and functions created under that owner. `anon` and `authenticated` currently have `USAGE` but not `CREATE` on `public`.
-- **Exploit preconditions:** A future ADAE object is created under `supabase_admin` rather than the currently observed `postgres` owner, and it is not separately hardened.
-- **Impact:** A future object may inherit broader grants than intended, particularly function EXECUTE. Current ADAE objects are not owned by `supabase_admin`, so this does not establish a present access-control breach.
-- **Remediation:** Keep ADAE migrations and objects `postgres`-owned unless an explicitly reviewed ownership/default-privilege model is introduced. The bootstrap regression suite now requires postgres ownership and verifies effective ACLs on newly created objects.
-- **Verification:** Live owner query found 33 ADAE tables and 37 ADAE functions owned by `postgres`; fresh PostgreSQL 17 bootstrap passes the owner and default-ACL checks.
-- **Status:** Current ADAE objects verified; latent platform-role risk documented.
-- **Residual risk:** Future migrations or administrative tooling that create ADAE objects under another owner must be reviewed against that owner's default ACLs.
-
-### ADAE-008 — Independent assurance and remaining scanner review are incomplete
-
-- **Severity:** Medium (release-readiness gap)
-- **Component:** Security assurance process
-- **Evidence:** The full PR A test matrix has not yet run. The remaining VisionEdge findings are not fully triaged; Semgrep and CodeRabbit review have not been confirmed for this branch; no independent penetration test has been completed.
-- **Exploit preconditions:** Unknown; this is a coverage gap, not a confirmed vulnerability.
-- **Impact:** Current evidence cannot support a claim of exhaustive security review or customer certification.
-- **Remediation:** Finish PR A CI and final code review; PR B will add independent cross-language conformance vectors, adversarial/fault tests, reproducible benchmarks, and customer evidence. Commission a scoped independent penetration test before making certification/security assurance claims.
-- **Verification:** Tracked as an explicit open finding.
-- **Status:** Open.
-- **Residual risk:** Unknown vulnerabilities and untested operational paths remain.
-
-## Verified test evidence to date
-
-| Check | Result |
-|---|---|
-| Full Python suite on disposable PostgreSQL 17 | 423 passed, 0 failed |
-| Ruff | All checks passed |
-| Python compileall | Passed |
-| Cryptography policy + signing/X.509/CRL/TLS/SPIFFE focused suite | 46 passed |
-| Worker toolchain policy | 2 passed |
-| Worker clean install with npm 11.6.4 | Passed |
-| Worker npm audit, high severity threshold | 0 vulnerabilities |
-| Cloudflare Worker tests | 15 passed |
-| Wrangler 4.170.0 deploy dry-run | Passed |
-| CI database contract and schema-ownership policy tests | Passed |
-| Disposable PostgreSQL 17 bootstrap/RLS/default ACL verifier | Passed: 33 tables, 32 policies, 37 functions |
-| Full frozen Python environment audit | 81 packages inventoried; no known vulnerabilities after setuptools 84.2.1 |
-| Python CycloneDX SBOM | 81 components |
-| Worker CycloneDX SBOM | 130 components |
-| Encrypted local PostgreSQL 17.12 PITR drill | Passed; measured restore 1.1424 seconds (lab-only; see limitations) |
-| MCP server-initialize and tools-list conformance | 1/1 each, no warnings |
-| GitHub Actions run #161 | All 27 workflow steps passed; job conclusion `success` |
-| Uploaded CI evidence artifact | ID `15562820775`; SHA-256 `f15b48b5df747e78c0c848adf8dadbd0f069785d0288187113dbd0fa9e6f9c1b`; expires 2026-12-16 |
-| ADAE conformance vectors | 103/103 passed across four profiles |
-
-The full Python suite passed 423 tests on disposable PostgreSQL 17. Conformance profiles passed 22/22 SPIFFE JWT-SVID, 29/29 delegation-chain, 17/17 cross-layer binding, and 35/35 revocation-freshness vectors (103 total). The encrypted local PITR drill passed on PostgreSQL 17.12 with a measured restore of 1.1424 seconds, but its report explicitly limits that result to a single ephemeral local timeline/key and does not establish production RTO, KMS custody, object lock, or multi-region recovery. MCP initialize and tools-list scenarios each passed 1/1. GitHub Actions run #161 also passed on the reviewed branch head and uploaded the dependency audit and SBOM evidence artifact. The artifact was inspected: Python audit JSON lists 81 dependencies with zero vulnerable records; npm audit reports zero vulnerabilities; Python SBOM contains 81 components; Worker SBOM contains 130 components.
+- Main CI run #307: successful.
+- Conformance workflow run #43: successful.
+- CodeQL run #44: successful for the previously configured Python-only analysis.
+- OpenSSF Scorecard run #16: successful.
+- Python suite: 686 passed and 19 skipped because the separate 0.21 migrated-schema database was not present in that run.
+- Separate migrated 0.21 schema/security integration matrix: 120 passed. This is a separate run and may overlap the baseline suite; the two counts are not presented as unique tests.
+- ADAE 0.21 conformance corpus: 58/58 passed.
+- Database-backed red-team harness: positive control passed and 16/16 attack cases were blocked.
+- Seven published conformance profiles: 174/174 passed.
+- Go verifier checks, race tests, fuzz campaigns, and pinned-toolchain `govulncheck`: passed in the isolated audit environment; no known Go vulnerabilities were reported by that scan.
+- Release asset SHA-256 digests matched GitHub-published asset digests; Sigstore verification succeeded for all six release subjects (wheel, source archive, SBOM across two releases).
+- Current worktree and tracked source on baseline were unchanged by the audit.
 
 ## Explicit limitations
 
-- No promise of “100% secure,” bug-free software, or immunity to penetration testing.
-- No independent penetration test or third-party protocol audit has been completed.
-- No production data or production DDL was changed during this branch work.
-- The Supabase platform role `supabase_admin` has broader default ACLs than `postgres`; current ADAE objects are all `postgres`-owned, and the bootstrap gate now enforces that ownership contract.
-- The local PostgreSQL 17 bootstrap is strong schema/privilege evidence but does not reproduce every Supabase-hosted extension, role, or platform setting.
-- Performance advisor findings are not resolved by index changes; representative workload evidence is still needed.
-- The remaining 18 VisionEdge findings are not fully reconciled in this interim report.
-- No production deployment, merge, or customer pilot is authorized by these test results.
+- This is an engineering review, not an independent third-party penetration test, protocol certification, or proof of absence of vulnerabilities.
+- Governance and GitHub release settings in the hardening branch are declarative until the PR is merged and `scripts/apply_github_governance.sh` is run by an administrator.
+- Existing historical release tags are unsigned; immutable-release mode cannot retroactively sign or freeze old release assets.
+- Independent witness administration/custody, production customer KMS/HSM custody, production CA/CRL lifecycle, and commercial-provider tenant integrations remain outside the evidence demonstrated by this repository audit.
+- A live SPIRE Workload API and CA rollover lab passed, but live CRL publication/leaf revocation remains open where the SPIRE Workload API exposed no CRLs.
+- AWS Bedrock AgentCore, Microsoft Entra, Google Cloud, and Aembit interoperability requires provider test tenants; no commercial production interoperability claim is made.
+- Production throughput, multi-region recovery, and legal enforceability of responsibility/liability records remain unproven. Signed responsibility evidence does not determine legal liability.
+- No IETF standardization, SPIFFE endorsement, government acceptance, or enterprise customer certification is claimed.
+
+
+## Hardening branch verification
+
+The isolated hardening branch was checked after the edits:
+
+- Regression tests for governance, release controls, and audit metadata: 11 passed.
+- `make lint`: Ruff and compile checks passed.
+- `make schema-check`: 3 valid envelopes accepted, 16 invalid envelopes rejected, zero disagreement.
+- `make install` after adding `test`, `spire`, and `host` extras, followed by `make test`: 667 passed, 23 skipped because PostgreSQL-backed fixtures/databases were not configured in this local run.
+- Go 1.26.11: `go mod verify`, `go test -race ./...`, and `go vet ./...` passed; `govulncheck -test ./...` reported no known vulnerabilities.
+- Cloudflare Worker: clean `npm ci`, 15/15 tests passed, `npm audit --audit-level=high` reported zero vulnerabilities, and Wrangler deployment dry-run passed.
+- Shell syntax check for the admin script passed. GitHub-hosted CI has not yet run on this hardening branch; PR CI is the next remote validation gate.

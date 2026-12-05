@@ -52,7 +52,7 @@ Contributions are accepted under Apache-2.0 (section 5 of the license), includin
 
 ## Development setup
 
-Requirements: Python 3.11+, and Docker (or a local PostgreSQL 17 instance) for the database tests.
+Requirements: Python 3.11.4 or later, and Docker (or a local PostgreSQL 17 instance) for the database tests.
 
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -84,9 +84,12 @@ See the [README quickstart](README.md#quickstart) for the full local environment
 
 ## Review and merge
 
-- `main` is protected: changes land through pull requests that pass the `test` check. CODEOWNERS are requested automatically.
-- Maintainers squash or rebase-merge; keep the sign-off in the final commit message.
-- Signed commits (GPG, SSH or Sigstore gitsign) are encouraged.
+- `main` accepts changes only through pull requests. The repository ruleset requires every listed CI check and CodeQL security scanning to pass.
+- Every pull request requires at least one approval from someone other than the author. The most recent reviewable push must be approved by someone other than the person who pushed it, stale approvals are dismissed, and review conversations must be resolved.
+- Maintainers squash or rebase-merge; merge commits are disabled. Do not bypass the required review or checks.
+- **DCO sign-off is required on every commit that enters `main`.** Add `Signed-off-by: Full Name <email>` using `git commit -s`. For existing commits, sign them during an interactive rebase (for example, `git rebase --signoff`) before opening or updating the pull request. The final squash commit must retain a sign-off.
+- Version tags must be annotated and cryptographically signed with a key GitHub verifies. The release workflow rejects lightweight, unsigned, invalid, or non-main tags. Published releases are immutable once repository release immutability is enabled.
+- Signed commits (GPG, SSH or Sigstore gitsign) are recommended; a DCO sign-off is a contribution attestation and is not a substitute for a cryptographic signature.
 
 ## Releases
 
