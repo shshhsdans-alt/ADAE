@@ -15,6 +15,7 @@ from .crypto_policy import (
     CryptoPolicyValidationError,
     CryptoPolicyVerifier,
     TrustedCryptoPolicyKey,
+    TrustedTransportObserverKey,
     VerifiedCryptoPolicy,
     crypto_policy_signing_kid,
 )
@@ -379,6 +380,149 @@ class PostgresLedger:
                 now=now,
                 liability_statements=liability_statements,
             )
+
+    async def consume_transport_observer_nonce(
+        self,
+        *,
+        tenant_id: str,
+        observer_kid: str,
+        observer_key_sha256: str,
+        target_spiffe_id: str,
+        policy_epoch: int,
+        policy_digest: str,
+        policy_signer_key_id: str,
+        policy_signer_algorithm: str,
+        policy_signer_public_key_bytes: bytes,
+        nonce: str,
+        expires_at: datetime,
+    ) -> bool:
+        """Atomically validate current observer/policy trust and consume a nonce."""
+        try:
+            tenant = str(uuid.UUID(str(tenant_id)))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("transport observer tenant_id must be a UUID") from exc
+        if not isinstance(observer_kid, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", observer_kid):
+            raise ValueError("transport observer key ID is invalid")
+        if not isinstance(observer_key_sha256, str) or not _BARE_SHA256.fullmatch(observer_key_sha256):
+            raise ValueError("transport observer public-key SHA-256 is invalid")
+        if not isinstance(target_spiffe_id, str) or not target_spiffe_id.startswith("spiffe://") or len(target_spiffe_id) > 512:
+            raise ValueError("transport observer policy target SPIFFE ID is invalid")
+        if isinstance(policy_epoch, bool) or not isinstance(policy_epoch, int) or policy_epoch < 1:
+            raise ValueError("transport observer policy epoch must be a positive integer")
+        if not isinstance(policy_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", policy_digest):
+            raise ValueError("transport observer policy digest is invalid")
+        if not isinstance(policy_signer_key_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", policy_signer_key_id):
+            raise ValueError("transport observer policy signer key ID is invalid")
+        if policy_signer_algorithm not in {"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}:
+            raise ValueError("transport observer policy signer algorithm is invalid")
+        if not isinstance(policy_signer_public_key_bytes, bytes) or len(policy_signer_public_key_bytes) not in {1312, 1952, 2592}:
+            raise ValueError("transport observer policy signer public key is invalid")
+        if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{64}", nonce):
+            raise ValueError("transport observer nonce is invalid")
+        if not isinstance(expires_at, datetime) or expires_at.tzinfo is None or expires_at.utcoffset() is None:
+            raise ValueError("transport observer expiry must be timezone-aware")
+        async with self._pool.connection() as conn:
+            cursor = await conn.execute(
+                """SELECT public.ada_transport_observer_consume_nonce_v1(
+                       %s::uuid,%s,%s,%s,%s::bigint,%s,%s,%s,%s::bytea,%s,%s::timestamptz
+                   )""",
+                (
+                    tenant,
+                    observer_kid,
+                    observer_key_sha256,
+                    target_spiffe_id,
+                    policy_epoch,
+                    policy_digest,
+                    policy_signer_key_id,
+                    policy_signer_algorithm,
+                    policy_signer_public_key_bytes,
+                    nonce,
+                    expires_at.astimezone(UTC),
+                ),
+            )
+            row = await cursor.fetchone()
+        if not row or not isinstance(row[0], bool):
+            raise LedgerRejected("transport observer nonce RPC returned an invalid result")
+        return row[0]
+
+    async def register_transport_observer_key(
+        self,
+        *,
+        tenant_id: str,
+        trusted_key: TrustedTransportObserverKey,
+    ) -> bool:
+        """Register an immutable public-only observer key via a restricted RPC."""
+        if not isinstance(trusted_key, TrustedTransportObserverKey):
+            raise TypeError("trusted_key must be a validated TrustedTransportObserverKey")
+        if trusted_key.revoked:
+            raise CryptoPolicyValidationError("revoked observer keys cannot be registered")
+        try:
+            tenant = str(uuid.UUID(str(tenant_id)))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("tenant_id must be a UUID") from exc
+        if trusted_key.tenant_id != tenant:
+            raise ValueError("observer key tenant does not match registration tenant")
+        key_digest = hashlib.sha256(trusted_key.public_key_bytes).hexdigest()
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                (tenant + ":ada-transport-observer",),
+            )
+            try:
+                cursor = await conn.execute(
+                    """SELECT public.ada_transport_observer_register_key_v1(
+                           %s::uuid,%s,%s,%s,%s,%s,%s
+                       )""",
+                    (
+                        tenant,
+                        trusted_key.kid,
+                        trusted_key.algorithm,
+                        trusted_key.public_key_bytes,
+                        key_digest,
+                        trusted_key.not_before,
+                        trusted_key.not_after,
+                    ),
+                )
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) in {"22023", "55000"}:
+                    raise CryptoPolicyValidationError(str(exc).splitlines()[0]) from exc
+                raise
+            row = await cursor.fetchone()
+        if not row or not isinstance(row[0], bool):
+            raise CryptoPolicyValidationError("transport observer key registration RPC returned an invalid result")
+        return row[0]
+
+    async def revoke_transport_observer_key(
+        self,
+        *,
+        tenant_id: str,
+        observer_kid: str,
+    ) -> datetime:
+        """Permanently revoke an observer key through its restricted RPC."""
+        try:
+            tenant = str(uuid.UUID(str(tenant_id)))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("tenant_id must be a UUID") from exc
+        if not isinstance(observer_kid, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", observer_kid):
+            raise ValueError("transport observer key ID is invalid")
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                (tenant + ":ada-transport-observer",),
+            )
+            try:
+                cursor = await conn.execute(
+                    "SELECT public.ada_transport_observer_revoke_key_v1(%s::uuid,%s)",
+                    (tenant, observer_kid),
+                )
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) == "22023":
+                    raise CryptoPolicyValidationError(str(exc).splitlines()[0]) from exc
+                raise
+            row = await cursor.fetchone()
+        if not row or not isinstance(row[0], datetime):
+            raise CryptoPolicyValidationError("transport observer key revocation RPC returned an invalid result")
+        return row[0]
 
     async def register_crypto_policy_trust_key(
         self,

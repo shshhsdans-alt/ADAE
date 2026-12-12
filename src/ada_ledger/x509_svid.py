@@ -202,6 +202,51 @@ class SpiffeX509SvidVerifier:
         self._verify_chain_revocation((leaf, *intermediates), now)
         return self._validate_leaf_certificate(leaf, now)
 
+    def verify_peer_certificate_chain_der(
+        self, certificate_chain_der: tuple[bytes, ...]
+    ) -> VerifiedSpiffeX509Svid:
+        """Independently verify a Go-terminated peer chain and its CRL state.
+
+        The input must be the TLS peer chain (leaf first, then intermediates)
+        from the accepted Go connection. Roots are never accepted from the
+        forwarded proof; path building is anchored only in this verifier's
+        deployment-pinned trust bundle.
+        """
+        if not isinstance(certificate_chain_der, tuple) or not 1 <= len(certificate_chain_der) <= 8:
+            raise SpiffeX509SvidError("Go TLS peer certificate chain has an invalid length")
+        if any(not isinstance(item, bytes) or not item or len(item) > 64 * 1024 for item in certificate_chain_der):
+            raise SpiffeX509SvidError("Go TLS peer certificate chain contains invalid DER")
+        if sum(len(item) for item in certificate_chain_der) > 512 * 1024:
+            raise SpiffeX509SvidError("Go TLS peer certificate chain exceeds its size limit")
+        try:
+            certificates = tuple(x509.load_der_x509_certificate(item) for item in certificate_chain_der)
+            leaf, *intermediates = certificates
+            # Go's VerifiedChains includes its trust anchor. Remove only roots
+            # already present in this independent verifier's pinned bundle;
+            # never trust a root supplied solely by the proxy proof.
+            trusted_root_fingerprints = {root.fingerprint(hashes.SHA256()) for root in self._trust_roots}
+            intermediates = [
+                certificate for certificate in intermediates
+                if certificate.fingerprint(hashes.SHA256()) not in trusted_root_fingerprints
+            ]
+            now = self._clock()
+            if now.tzinfo is None:
+                raise ValueError("clock must return a timezone-aware datetime")
+            now = now.astimezone(UTC)
+            chain_verifier = (
+                verification.PolicyBuilder()
+                .store(verification.Store(self._trust_roots))
+                .time(now)
+                .build_client_verifier()
+            )
+            chain_verifier.verify(leaf, intermediates)
+        except SpiffeX509SvidError:
+            raise
+        except (ValueError, TypeError, x509.DuplicateExtension, verification.VerificationError) as exc:
+            raise SpiffeX509SvidError("Go TLS peer certificate chain is not trusted by the pinned SPIFFE bundle") from exc
+        self._verify_chain_revocation((leaf, *intermediates), now)
+        return self._validate_leaf_certificate(leaf, now)
+
     def _verify_chain_revocation(
         self, chain: tuple[x509.Certificate, ...], now: datetime
     ) -> None:

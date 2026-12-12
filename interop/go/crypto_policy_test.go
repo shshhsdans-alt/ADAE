@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"filippo.io/mldsa"
 	"testing"
 	"time"
 )
@@ -65,6 +67,89 @@ func cryptoPolicyInputFromVector(t *testing.T, vector cryptoPolicyTestVector) Cr
 		ExpectedTenantID: vector.TenantID, ExpectedTargetSPIFFE: vector.TargetSPIFFEID,
 		MinimumEpoch: vector.MinimumEpoch, Now: now,
 	}
+}
+
+// liveCryptoPolicyForTest creates a short-lived, freshly signed policy for
+// tests that exercise time.Now()-based runtime enforcement. The fixed
+// interop vectors intentionally keep their historical timestamps.
+func liveCryptoPolicyForTest(t *testing.T) VerifiedCryptoPolicy {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	issued := now.Format(time.RFC3339)
+	privateKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate ephemeral ML-DSA test key: %v", err)
+	}
+	const kid = "live-test-ml-dsa-65"
+	const issuer = "urn:adae:crypto-policy-authority:live-test"
+	const tenant = "interop-tenant"
+	const target = "spiffe://example.org/ns/prod/sa/interop-agent"
+	pqOnly := func() CryptoPolicySignaturePurpose {
+		return CryptoPolicySignaturePurpose{
+			RequiredAlgorithms: []string{"ML-DSA-65"},
+			AllowedAlgorithms:  []string{"ML-DSA-65"},
+		}
+	}
+	policy := CryptoPolicyPayload{
+		SchemaVersion:  CryptoPolicySchemaVersion,
+		PolicyID:       "live-transport-test-policy",
+		Issuer:         issuer,
+		TenantID:       tenant,
+		TargetSPIFFEID: target,
+		Epoch:          1,
+		IssuedAt:       issued,
+		NotBefore:      issued,
+		ExpiresAt:      now.Add(24 * time.Hour).Format(time.RFC3339),
+		Purposes: CryptoPolicyPurposes{
+			TLSKeyEstablishment: CryptoPolicyTLSKeyEstablishment{
+				AllowedGroups: []string{"X25519MLKEM768", "SecP256r1MLKEM768"},
+			},
+			DelegationSignature: pqOnly(),
+			RevocationSignature: pqOnly(),
+			EvidenceSignature:   pqOnly(),
+		},
+	}
+	payloadRaw, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadCanonical, err := Canonicalize(payloadRaw)
+	if err != nil {
+		t.Fatalf("canonicalize live test policy: %v", err)
+	}
+	headerRaw, err := json.Marshal(map[string]string{
+		"alg": "ML-DSA-65", "kid": kid, "typ": cryptoPolicyJWSContentType,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headerCanonical, err := Canonicalize(headerRaw)
+	if err != nil {
+		t.Fatalf("canonicalize live test JWS header: %v", err)
+	}
+	encodedHeader := base64.RawURLEncoding.EncodeToString(headerCanonical)
+	encodedPayload := base64.RawURLEncoding.EncodeToString(payloadCanonical)
+	signingInput := encodedHeader + "." + encodedPayload
+	signature, err := privateKey.Sign(nil, []byte(signingInput), &mldsa.Options{Context: ""})
+	if err != nil {
+		t.Fatalf("sign live test policy: %v", err)
+	}
+	compact := signingInput + "." + base64.RawURLEncoding.EncodeToString(signature)
+	verified, err := VerifyCryptoPolicy(CryptoPolicyVerifyInput{
+		CompactJWS: compact,
+		TrustedKeys: map[string]CryptoPolicyTrustedKey{
+			kid: {
+				KID: kid, Algorithm: "ML-DSA-65", Issuer: issuer,
+				PublicKeyBytes: privateKey.PublicKey().Bytes(),
+			},
+		},
+		ExpectedTenantID: tenant, ExpectedTargetSPIFFE: target,
+		MinimumEpoch: 1, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("verify freshly signed live test policy: %v", err)
+	}
+	return verified
 }
 
 func TestCryptoPolicyVerifiesPythonRFC9964Vector(t *testing.T) {
@@ -247,7 +332,7 @@ func TestCryptoPolicySnapshotCannotMutateVerifiedEnforcementState(t *testing.T) 
 	snapshot.Purposes.TLSKeyEstablishment.AllowedGroups[0] = "secp256r1"
 	snapshot.Purposes.DelegationSignature.RequiredAlgorithms[0] = "EdDSA"
 	snapshot.PolicyID = "attacker-mutated-copy"
-	if err := CheckCryptoPolicyTLS(verified, "TLSv1.3", "X25519MLKEM768"); err != nil {
+	if err := CheckCryptoPolicyTLSAt(verified, "TLSv1.3", "X25519MLKEM768", verified.NotBefore()); err != nil {
 		t.Fatalf("external snapshot mutation changed verified TLS policy: %v", err)
 	}
 	if err := CheckCryptoPolicySignatureAlgorithms(verified, "delegation_signature", []string{"ML-DSA-65"}, verified.NotBefore()); err != nil {
@@ -309,7 +394,7 @@ func makeCryptoPolicyTLSServerCertificate(t *testing.T, peerSPIFFE string) (tls.
 		DNSNames: []string{"server.example.org"}, URIs: []*url.URL{peerURI},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
 		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {

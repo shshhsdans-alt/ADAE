@@ -35,8 +35,8 @@ BEGIN
   SELECT count(*) INTO table_count
   FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
   WHERE n.nspname='public' AND c.relkind='r' AND c.relname LIKE 'ada_%';
-  IF table_count <> 44 THEN
-    RAISE EXCEPTION 'ADAE 0.21 bootstrap expected 44 public tables, found %', table_count;
+  IF table_count <> 46 THEN
+    RAISE EXCEPTION 'ADAE bootstrap expected 46 public tables, found %', table_count;
   END IF;
 
   IF has_table_privilege('anon', 'public.ada_crypto_policy_trust_keys', 'SELECT,INSERT,UPDATE,DELETE')
@@ -46,6 +46,34 @@ BEGIN
     OR has_table_privilege('authenticated', 'public.ada_crypto_policy_versions', 'SELECT,INSERT,UPDATE,DELETE')
     OR has_table_privilege('service_role', 'public.ada_crypto_policy_versions', 'SELECT,INSERT,UPDATE,DELETE') THEN
     RAISE EXCEPTION 'crypto-policy tables must be inaccessible directly to API/runtime roles';
+  END IF;
+
+  IF has_table_privilege('anon', 'public.ada_transport_observer_nonces', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    OR has_table_privilege('authenticated', 'public.ada_transport_observer_nonces', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    OR has_table_privilege('service_role', 'public.ada_transport_observer_nonces', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    OR has_table_privilege('anon', 'public.ada_transport_observer_trust_keys', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    OR has_table_privilege('authenticated', 'public.ada_transport_observer_trust_keys', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    OR has_table_privilege('service_role', 'public.ada_transport_observer_trust_keys', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') THEN
+    RAISE EXCEPTION 'transport-observer tables must be inaccessible directly to API/runtime roles';
+  END IF;
+
+  IF has_function_privilege('anon', 'public.ada_transport_observer_register_key_v1(uuid,text,text,bytea,text,timestamp with time zone,timestamp with time zone)', 'EXECUTE')
+    OR has_function_privilege('authenticated', 'public.ada_transport_observer_register_key_v1(uuid,text,text,bytea,text,timestamp with time zone,timestamp with time zone)', 'EXECUTE')
+    OR has_function_privilege('anon', 'public.ada_transport_observer_revoke_key_v1(uuid,text)', 'EXECUTE')
+    OR has_function_privilege('authenticated', 'public.ada_transport_observer_revoke_key_v1(uuid,text)', 'EXECUTE')
+    OR has_function_privilege('anon', 'public.ada_transport_observer_consume_nonce_v1(uuid,text,text,text,bigint,text,text,text,bytea,text,timestamp with time zone)', 'EXECUTE')
+    OR has_function_privilege('authenticated', 'public.ada_transport_observer_consume_nonce_v1(uuid,text,text,text,bigint,text,text,text,bytea,text,timestamp with time zone)', 'EXECUTE')
+    OR NOT has_function_privilege('service_role', 'public.ada_transport_observer_register_key_v1(uuid,text,text,bytea,text,timestamp with time zone,timestamp with time zone)', 'EXECUTE')
+    OR NOT has_function_privilege('service_role', 'public.ada_transport_observer_revoke_key_v1(uuid,text)', 'EXECUTE')
+    OR NOT has_function_privilege('service_role', 'public.ada_transport_observer_consume_nonce_v1(uuid,text,text,text,bigint,text,text,text,bytea,text,timestamp with time zone)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'transport-observer RPC execution must be limited to service_role';
+  END IF;
+
+  IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relname IN (
+        'ada_transport_observer_nonces', 'ada_transport_observer_trust_keys'
+      ) AND c.relkind='r' AND c.relrowsecurity AND c.relforcerowsecurity) <> 2 THEN
+    RAISE EXCEPTION 'both transport-observer tables must enforce row-level security';
   END IF;
 
   IF has_function_privilege('anon', 'public.ada_crypto_policy_register_trust_key_v1(uuid,text,text,text,bytea,timestamp with time zone,timestamp with time zone)', 'EXECUTE')
@@ -64,10 +92,10 @@ BEGIN
 
   SELECT count(*) INTO policy_count
   FROM pg_policies WHERE schemaname='public' AND tablename LIKE 'ada_%';
-  -- The private TUS checkpoint and both RPC-only crypto-policy tables
-  -- intentionally have no Data API policy; the latter are reached only
-  -- through the narrowly scoped SECURITY DEFINER RPCs below.
-  IF policy_count < table_count - 3 THEN
+  -- The private TUS checkpoint, both RPC-only crypto-policy tables, and
+  -- both RPC-only transport-observer tables intentionally have no Data API
+  -- policies; they are reached only through narrowly scoped SECURITY DEFINER RPCs.
+  IF policy_count < table_count - 5 THEN
     RAISE EXCEPTION 'expected policies on all client-facing ADAE tables; found % policies for % tables', policy_count, table_count;
   END IF;
 
@@ -85,6 +113,15 @@ BEGIN
     )
   ) THEN
     RAISE EXCEPTION 'crypto-policy tables must not expose client-facing RLS policies';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname='public' AND tablename IN (
+      'ada_transport_observer_nonces', 'ada_transport_observer_trust_keys'
+    )
+  ) THEN
+    RAISE EXCEPTION 'transport-observer tables must not expose client-facing RLS policies';
   END IF;
 
   IF EXISTS (

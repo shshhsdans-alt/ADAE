@@ -17,6 +17,8 @@ from .canonical_json import CanonicalizationError, canonicalize_json, parse_json
 from .interop import parse_spiffe_id
 
 JWS_TYPE = "application/adae-crypto-policy+jws"
+TRANSPORT_ATTESTATION_JWS_TYPE = "application/adae-transport-observer+jws"
+TRANSPORT_ATTESTATION_PROFILE = "adae-transport-observer-attestation/1"
 POLICY_SCHEMA_VERSION = "adae-crypto-policy/1"
 MAX_CRYPTO_POLICY_EPOCH = (1 << 53) - 1
 POLICY_PURPOSES = frozenset(
@@ -39,6 +41,7 @@ _KID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SHA256_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _KEY_LENGTHS = {"ML-DSA-44": 1312, "ML-DSA-65": 1952, "ML-DSA-87": 2592}
 _VERIFIED_POLICY_SEAL = object()
+_VERIFIED_TRANSPORT_ATTESTATION_SEAL = object()
 
 
 class CryptoPolicyError(ValueError):
@@ -89,6 +92,61 @@ class TrustedCryptoPolicyKey:
                 raise CryptoPolicyValidationError("policy key validity timestamps must be timezone-aware")
         if self.not_before is not None and self.not_after is not None and self.not_after <= self.not_before:
             raise CryptoPolicyValidationError("policy key validity window is empty")
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedTransportObserverKey:
+    """Independently provisioned public-only key for a TLS observer, not a policy authority."""
+
+    kid: str
+    tenant_id: str
+    algorithm: str
+    public_key_bytes: bytes
+    not_before: datetime | None = None
+    not_after: datetime | None = None
+    revoked: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kid, str) or not _KID.fullmatch(self.kid):
+            raise CryptoPolicyValidationError("transport observer key id is invalid")
+        if not isinstance(self.tenant_id, str) or not self.tenant_id or len(self.tenant_id) > 256:
+            raise CryptoPolicyValidationError("transport observer key tenant scope is invalid")
+        if not isinstance(self.algorithm, str) or self.algorithm not in PQ_SIGNATURE_ALGORITHMS:
+            raise CryptoPolicyValidationError("transport observer key must use ML-DSA")
+        if not isinstance(self.public_key_bytes, bytes) or len(self.public_key_bytes) != _KEY_LENGTHS[self.algorithm]:
+            raise CryptoPolicyValidationError("transport observer public key length is invalid")
+        if not isinstance(self.revoked, bool):
+            raise CryptoPolicyValidationError("transport observer key revocation state must be boolean")
+        for value in (self.not_before, self.not_after):
+            if value is not None and (not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None):
+                raise CryptoPolicyValidationError("transport observer key validity timestamps must be timezone-aware")
+        if self.not_before is not None and self.not_after is not None and self.not_after <= self.not_before:
+            raise CryptoPolicyValidationError("transport observer key validity window is empty")
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedTransportAttestation:
+    """Immutable transport facts authenticated by a trusted observer signature."""
+
+    observer_kid: str
+    tenant_id: str
+    policy_id: str
+    policy_epoch: int
+    policy_digest: str
+    transport_connection_id: str
+    request_nonce: str
+    request_digest: str
+    peer_spiffe_id: str
+    peer_certificate_sha256: str
+    tls_version: str
+    negotiated_group: str
+    observed_at: datetime
+    expires_at: datetime
+    _verification_seal: object = dataclass_field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._verification_seal is not _VERIFIED_TRANSPORT_ATTESTATION_SEAL:
+            raise TypeError("VerifiedTransportAttestation objects must be created by verify_transport_observer_attestation")
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,6 +468,151 @@ def check_tls_negotiation(
         raise CryptoPolicyDenied("TLS version is not TLS 1.3")
     if negotiated_group not in tls_policy["allowed_groups"]:
         raise CryptoPolicyDenied("actual negotiated TLS group is not an allowed PQ/T hybrid group")
+
+
+def verify_transport_observer_attestation(
+    compact_jws: str,
+    *,
+    policy: VerifiedCryptoPolicy,
+    trusted_observer_keys: Mapping[str, TrustedTransportObserverKey],
+    expected_connection_id: str,
+    expected_request_nonce: str,
+    expected_request_digest: str,
+    peer_svid_expires_at: datetime,
+    now: datetime | None = None,
+    max_age: timedelta = timedelta(seconds=30),
+) -> VerifiedTransportAttestation:
+    """Verify an observer-signed measurement from the actual TLS ingress socket.
+
+    This authenticates transport facts only. The caller must separately bind the
+    returned connection, peer and request to its authenticated principal/action.
+    """
+    _require_verified_policy(policy)
+    current_time = now if now is not None else datetime.now(UTC)
+    if not isinstance(current_time, datetime) or current_time.tzinfo is None or current_time.utcoffset() is None:
+        raise CryptoPolicyValidationError("transport attestation verification time must be timezone-aware")
+    if not isinstance(peer_svid_expires_at, datetime) or peer_svid_expires_at.tzinfo is None or peer_svid_expires_at.utcoffset() is None:
+        raise CryptoPolicyValidationError("peer SVID expiry must be timezone-aware")
+    if not isinstance(max_age, timedelta) or max_age <= timedelta(0) or max_age > timedelta(seconds=30):
+        raise CryptoPolicyValidationError("transport attestation maximum age must be between zero and 30 seconds")
+    if current_time < policy.not_before or current_time >= policy.expires_at:
+        raise CryptoPolicyDenied("crypto policy is not currently valid for transport attestation verification")
+    if not isinstance(expected_connection_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{16,128}", expected_connection_id):
+        raise CryptoPolicyValidationError("expected server-generated transport connection id is invalid")
+    if not isinstance(expected_request_nonce, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", expected_request_nonce):
+        raise CryptoPolicyValidationError("expected per-request observer nonce is invalid")
+    if not isinstance(expected_request_digest, str) or not _SHA256_DIGEST.fullmatch(expected_request_digest):
+        raise CryptoPolicyValidationError("expected canonical request digest is invalid")
+    if not isinstance(trusted_observer_keys, Mapping) or not trusted_observer_keys:
+        raise CryptoPolicyValidationError("independently trusted transport observer keys are required")
+    if not isinstance(compact_jws, str) or not compact_jws.isascii() or not compact_jws or len(compact_jws) > 1_048_576:
+        raise CryptoPolicySignatureError("transport observer JWS is missing, non-ASCII or exceeds the size limit")
+    segments = compact_jws.split(".")
+    if len(segments) != 3:
+        raise CryptoPolicySignatureError("transport observer attestation must use compact JWS")
+    try:
+        protected_raw, payload_raw, signature = (_b64url_decode(part) for part in segments)
+        header = parse_json_strict(protected_raw)
+        payload = parse_json_strict(payload_raw)
+        if not isinstance(header, dict) or canonicalize_json(header) != protected_raw:
+            raise CryptoPolicySignatureError("transport observer protected header must be canonical JSON")
+        if not isinstance(payload, dict) or canonicalize_json(payload) != payload_raw:
+            raise CryptoPolicyValidationError("transport observer payload must use RFC 8785 JCS")
+    except CanonicalizationError as exc:
+        raise CryptoPolicyValidationError("transport observer payload is not canonical JSON") from exc
+    except (ValueError, TypeError) as exc:
+        raise CryptoPolicySignatureError("transport observer JWS encoding is invalid") from exc
+    if set(header) != {"alg", "kid", "typ"} or header.get("typ") != TRANSPORT_ATTESTATION_JWS_TYPE:
+        raise CryptoPolicySignatureError("transport observer protected header is unsupported")
+    algorithm, kid = header.get("alg"), header.get("kid")
+    key = trusted_observer_keys.get(kid) if isinstance(kid, str) else None
+    if key is None or not isinstance(key, TrustedTransportObserverKey) or key.kid != kid:
+        raise CryptoPolicySignatureError("transport observer signing key is not trusted")
+    if key.revoked:
+        raise CryptoPolicySignatureError("transport observer signing key is revoked")
+    if key.tenant_id != policy.tenant_id:
+        raise CryptoPolicySignatureError("transport observer signing key is not trusted for this tenant")
+    if key.algorithm != algorithm:
+        raise CryptoPolicySignatureError("transport observer JWS algorithm does not match its trusted key")
+    if key.not_before is not None and current_time < key.not_before:
+        raise CryptoPolicySignatureError("transport observer signing key is not yet valid")
+    if key.not_after is not None and current_time >= key.not_after:
+        raise CryptoPolicySignatureError("transport observer signing key is expired")
+    evidence_policy = policy.purposes["evidence_signature"]
+    if tuple(evidence_policy["required_algorithms"]) != (algorithm,) or algorithm not in evidence_policy["allowed_algorithms"]:
+        raise CryptoPolicySignatureError("observer signing algorithm does not satisfy the verified evidence-signature policy")
+    try:
+        public_key_type = {
+            "ML-DSA-44": mldsa.MLDSA44PublicKey,
+            "ML-DSA-65": mldsa.MLDSA65PublicKey,
+            "ML-DSA-87": mldsa.MLDSA87PublicKey,
+        }[algorithm]
+        public_key_type.from_public_bytes(key.public_key_bytes).verify(
+            signature, f"{segments[0]}.{segments[1]}".encode("ascii"), context=b""
+        )
+    except InvalidSignature as exc:
+        raise CryptoPolicySignatureError("transport observer ML-DSA signature is invalid") from exc
+    except (KeyError, ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        raise CryptoPolicySignatureError("transport observer ML-DSA key or signature is unsupported") from exc
+
+    expected_fields = {
+        "profile", "observer_kid", "tenant_id", "policy_id", "policy_epoch", "policy_digest",
+        "transport_connection_id", "request_nonce", "request_digest", "peer_spiffe_id", "peer_certificate_sha256",
+        "tls_version", "negotiated_group", "observed_at", "expires_at",
+    }
+    if set(payload) != expected_fields or payload.get("profile") != TRANSPORT_ATTESTATION_PROFILE:
+        raise CryptoPolicyValidationError("transport observer attestation fields or profile are unsupported")
+    if payload.get("observer_kid") != kid:
+        raise CryptoPolicyValidationError("transport observer key id does not match its signed payload")
+    policy_epoch = payload.get("policy_epoch")
+    if (
+        payload.get("tenant_id") != policy.tenant_id
+        or not isinstance(payload.get("policy_id"), str) or not payload["policy_id"]
+        or isinstance(policy_epoch, bool) or not isinstance(policy_epoch, int) or policy_epoch < 1
+        or not isinstance(payload.get("policy_digest"), str) or not _SHA256_DIGEST.fullmatch(payload["policy_digest"])
+        or (payload["policy_id"], policy_epoch, payload["policy_digest"])
+        != (policy.policy_id, policy.epoch, policy.policy_digest)
+    ):
+        raise CryptoPolicyDenied("transport observer attestation policy binding mismatch")
+    if payload.get("transport_connection_id") != expected_connection_id:
+        raise CryptoPolicyDenied("transport observer attestation connection binding mismatch")
+    if payload.get("request_nonce") != expected_request_nonce:
+        raise CryptoPolicyDenied("transport observer attestation request nonce mismatch")
+    if payload.get("request_digest") != expected_request_digest:
+        raise CryptoPolicyDenied("transport observer attestation request digest mismatch")
+    if payload.get("peer_spiffe_id") != policy.target_spiffe_id:
+        raise CryptoPolicyDenied("transport observer attestation peer SPIFFE identity mismatch")
+    cert_digest = payload.get("peer_certificate_sha256")
+    if not isinstance(cert_digest, str) or not _SHA256_DIGEST.fullmatch(cert_digest):
+        raise CryptoPolicyValidationError("transport observer peer certificate digest is invalid")
+    if payload.get("tls_version") != "TLSv1.3":
+        raise CryptoPolicyDenied("transport observer did not measure TLS 1.3")
+    group = payload.get("negotiated_group")
+    if not isinstance(group, str) or group not in HYBRID_TLS_GROUPS or group not in policy.purposes["tls_key_establishment"]["allowed_groups"]:
+        raise CryptoPolicyDenied("transport observer measured a TLS group outside the hybrid policy")
+    observed, expiry = payload.get("observed_at"), payload.get("expires_at")
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in (observed, expiry)):
+        raise CryptoPolicyValidationError("transport observer timestamps must be integer Unix seconds")
+    try:
+        observed_at, expires_at = datetime.fromtimestamp(observed, UTC), datetime.fromtimestamp(expiry, UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise CryptoPolicyValidationError("transport observer timestamp is outside the supported range") from exc
+    if observed_at < policy.not_before - timedelta(seconds=5) or observed_at >= policy.expires_at:
+        raise CryptoPolicyDenied("transport observer timestamp is outside the verified policy window")
+    if observed_at > current_time + timedelta(seconds=5) or current_time - observed_at > max_age:
+        raise CryptoPolicyDenied("transport observer attestation is stale or from the future")
+    if expires_at <= current_time or expires_at <= observed_at or expires_at - observed_at > max_age:
+        raise CryptoPolicyDenied("transport observer attestation lifetime is invalid")
+    if expires_at > policy.expires_at or expires_at > peer_svid_expires_at.astimezone(UTC):
+        raise CryptoPolicyDenied("transport observer attestation outlives policy or peer SVID")
+    return VerifiedTransportAttestation(
+        observer_kid=kid, tenant_id=policy.tenant_id, policy_id=policy.policy_id, policy_epoch=policy.epoch,
+        policy_digest=policy.policy_digest, transport_connection_id=expected_connection_id,
+        request_nonce=expected_request_nonce, request_digest=expected_request_digest,
+        peer_spiffe_id=policy.target_spiffe_id, peer_certificate_sha256=cert_digest,
+        tls_version="TLSv1.3", negotiated_group=group, observed_at=observed_at,
+        expires_at=expires_at, _verification_seal=_VERIFIED_TRANSPORT_ATTESTATION_SEAL,
+    )
 
 
 def check_signature_algorithms(

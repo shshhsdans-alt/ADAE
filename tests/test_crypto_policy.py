@@ -564,3 +564,290 @@ def test_enforcement_helpers_reject_unverified_policy_objects():
         check_signature_algorithms(
             None, purpose="delegation_signature", observed_algorithms=["ML-DSA-65"], now=NOW
         )
+
+
+def _transport_attestation_payload(policy, *, observed_at=None, expires_at=None, **overrides):
+    payload = {
+        "profile": "adae-transport-observer-attestation/1",
+        "observer_kid": "observer-test-key-1",
+        "tenant_id": policy.tenant_id,
+        "policy_id": policy.policy_id,
+        "policy_epoch": policy.epoch,
+        "policy_digest": policy.policy_digest,
+        "transport_connection_id": "a" * 32,
+        "request_nonce": "A1234567890123456789012345678901",
+        "request_digest": "sha256:" + "c" * 64,
+        "peer_spiffe_id": TARGET,
+        "peer_certificate_sha256": "sha256:" + "b" * 64,
+        "tls_version": "TLSv1.3",
+        "negotiated_group": "X25519MLKEM768",
+        "observed_at": int((observed_at or NOW).timestamp()),
+        "expires_at": int((expires_at or (NOW + timedelta(seconds=20))).timestamp()),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _signed_transport_attestation(payload, private_key, *, kid="observer-test-key-1", alg="ML-DSA-65"):
+    protected = {
+        "alg": alg,
+        "kid": kid,
+        "typ": "application/adae-transport-observer+jws",
+    }
+    protected_segment = _b64url(canonicalize_json(protected))
+    payload_segment = _b64url(canonicalize_json(payload))
+    signing_input = f"{protected_segment}.{payload_segment}".encode("ascii")
+    signature = private_key.sign(signing_input, context=b"")
+    return f"{protected_segment}.{payload_segment}.{_b64url(signature)}"
+
+
+def test_verifies_independently_signed_transport_observer_attestation(authority):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+    from ada_ledger.crypto_policy import (
+        TrustedTransportObserverKey,
+        verify_transport_observer_attestation,
+    )
+
+    policy_private, policy_trusted = authority
+    policy = _verify(_jws(_policy(), policy_private), policy_trusted)
+    observer_private = MLDSA65PrivateKey.generate()
+    observer_trusted = TrustedTransportObserverKey(
+        kid="observer-test-key-1",
+        tenant_id=TENANT,
+        algorithm="ML-DSA-65",
+        public_key_bytes=observer_private.public_key().public_bytes_raw(),
+    )
+    token = _signed_transport_attestation(_transport_attestation_payload(policy), observer_private)
+
+    verified = verify_transport_observer_attestation(
+        token,
+        policy=policy,
+        trusted_observer_keys={observer_trusted.kid: observer_trusted},
+        expected_connection_id="a" * 32,
+        expected_request_nonce="A1234567890123456789012345678901",
+        expected_request_digest="sha256:" + "c" * 64,
+        peer_svid_expires_at=NOW + timedelta(hours=1),
+        now=NOW + timedelta(seconds=5),
+    )
+
+    assert verified.observer_kid == observer_trusted.kid
+    assert verified.request_nonce == "A1234567890123456789012345678901"
+    assert verified.request_digest == "sha256:" + "c" * 64
+    assert verified.policy_digest == policy.policy_digest
+    assert verified.peer_spiffe_id == TARGET
+    assert verified.negotiated_group == "X25519MLKEM768"
+
+
+def test_verified_transport_attestation_cannot_be_forged_by_direct_construction():
+    from datetime import UTC, datetime
+
+    from ada_ledger.crypto_policy import VerifiedTransportAttestation
+
+    now = datetime.now(UTC)
+    with pytest.raises(TypeError, match="must be created by verify_transport_observer_attestation"):
+        VerifiedTransportAttestation(
+            observer_kid="untrusted",
+            tenant_id="tenant-a",
+            policy_id="policy-1",
+            policy_epoch=1,
+            policy_digest="sha256:" + "1" * 64,
+            transport_connection_id="connection-0123456789",
+            request_nonce="A1234567890123456789012345678901",
+            request_digest="sha256:" + "c" * 64,
+            peer_spiffe_id="spiffe://example.org/ns/prod/sa/worker",
+            peer_certificate_sha256="sha256:" + "2" * 64,
+            tls_version="TLSv1.3",
+            negotiated_group="X25519MLKEM768",
+            observed_at=now,
+            expires_at=now.replace(second=(now.second + 1) % 60),
+            _verification_seal=object(),
+        )
+
+
+def test_transport_observer_attestation_fails_closed_on_binding_and_time_errors(authority):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+    from ada_ledger.crypto_policy import (
+        CryptoPolicyDenied,
+        TrustedTransportObserverKey,
+        verify_transport_observer_attestation,
+    )
+
+    policy_private, policy_trusted = authority
+    policy = _verify(_jws(_policy(), policy_private), policy_trusted)
+    observer_private = MLDSA65PrivateKey.generate()
+    observer_trusted = TrustedTransportObserverKey(
+        kid="observer-test-key-1",
+        tenant_id=TENANT,
+        algorithm="ML-DSA-65",
+        public_key_bytes=observer_private.public_key().public_bytes_raw(),
+    )
+    trusted = {observer_trusted.kid: observer_trusted}
+    base = _transport_attestation_payload(policy)
+
+    def verify(
+        payload, *, connection_id="a" * 32, nonce="A1234567890123456789012345678901",
+        digest="sha256:" + "c" * 64, now=NOW + timedelta(seconds=5), peer_expiry=NOW + timedelta(hours=1),
+    ):
+        token = _signed_transport_attestation(payload, observer_private)
+        return verify_transport_observer_attestation(
+            token, policy=policy, trusted_observer_keys=trusted,
+            expected_connection_id=connection_id,
+            expected_request_nonce=nonce,
+            expected_request_digest=digest,
+            peer_svid_expires_at=peer_expiry, now=now,
+        )
+
+    with pytest.raises(CryptoPolicyDenied, match="connection binding"):
+        verify(base, connection_id="c" * 32)
+    with pytest.raises(CryptoPolicyDenied, match="request nonce mismatch"):
+        verify(base, nonce="B1234567890123456789012345678901")
+    with pytest.raises(CryptoPolicyDenied, match="request digest mismatch"):
+        verify(base, digest="sha256:" + "d" * 64)
+    with pytest.raises(CryptoPolicyDenied, match="policy binding mismatch"):
+        verify({**base, "tenant_id": "other-tenant"})
+    with pytest.raises(CryptoPolicyDenied, match="hybrid policy"):
+        verify({**base, "negotiated_group": "secp256r1"})
+    with pytest.raises(CryptoPolicyDenied, match="stale or from the future"):
+        verify({**base, "observed_at": int((NOW - timedelta(minutes=1)).timestamp())})
+    with pytest.raises(CryptoPolicyDenied, match="outlives policy or peer SVID"):
+        verify(base, peer_expiry=NOW + timedelta(seconds=10))
+    with pytest.raises(CryptoPolicySignatureError, match="signature is invalid"):
+        token = _signed_transport_attestation(base, observer_private)
+        parts = token.split(".")
+        parts[2] = _b64url(b"x" * 3309)
+        verify_transport_observer_attestation(
+            ".".join(parts), policy=policy, trusted_observer_keys=trusted,
+            expected_connection_id="a" * 32,
+            expected_request_nonce="A1234567890123456789012345678901",
+            expected_request_digest="sha256:" + "c" * 64,
+            peer_svid_expires_at=NOW + timedelta(hours=1),
+            now=NOW + timedelta(seconds=5),
+        )
+
+
+def test_transport_observer_attestation_rejects_revoked_and_unknown_keys(authority):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+    from ada_ledger.crypto_policy import (
+        TrustedTransportObserverKey,
+        verify_transport_observer_attestation,
+    )
+
+    policy_private, policy_trusted = authority
+    policy = _verify(_jws(_policy(), policy_private), policy_trusted)
+    observer_private = MLDSA65PrivateKey.generate()
+    token = _signed_transport_attestation(_transport_attestation_payload(policy), observer_private)
+    revoked = TrustedTransportObserverKey(
+        kid="observer-test-key-1", tenant_id=TENANT, algorithm="ML-DSA-65",
+        public_key_bytes=observer_private.public_key().public_bytes_raw(), revoked=True,
+    )
+    wrong_tenant = TrustedTransportObserverKey(
+        kid="observer-test-key-1", tenant_id="other-tenant", algorithm="ML-DSA-65",
+        public_key_bytes=observer_private.public_key().public_bytes_raw(),
+    )
+    with pytest.raises(CryptoPolicySignatureError, match="not trusted for this tenant"):
+        verify_transport_observer_attestation(
+            token, policy=policy, trusted_observer_keys={wrong_tenant.kid: wrong_tenant},
+            expected_connection_id="a" * 32,
+            expected_request_nonce="A1234567890123456789012345678901",
+            expected_request_digest="sha256:" + "c" * 64,
+            peer_svid_expires_at=NOW + timedelta(hours=1), now=NOW + timedelta(seconds=5),
+        )
+    with pytest.raises(CryptoPolicySignatureError, match="revoked"):
+        verify_transport_observer_attestation(
+            token, policy=policy, trusted_observer_keys={revoked.kid: revoked},
+            expected_connection_id="a" * 32,
+            expected_request_nonce="A1234567890123456789012345678901",
+            expected_request_digest="sha256:" + "c" * 64,
+            peer_svid_expires_at=NOW + timedelta(hours=1),
+            now=NOW + timedelta(seconds=5),
+        )
+    with pytest.raises(CryptoPolicyValidationError, match="trusted transport observer keys"):
+        verify_transport_observer_attestation(
+            token, policy=policy, trusted_observer_keys={},
+            expected_connection_id="a" * 32,
+            expected_request_nonce="A1234567890123456789012345678901",
+            expected_request_digest="sha256:" + "c" * 64,
+            peer_svid_expires_at=NOW + timedelta(hours=1),
+            now=NOW + timedelta(seconds=5),
+        )
+
+
+def test_python_verifies_go_signed_live_hybrid_transport_attestation_vector():
+    import json
+
+    from ada_ledger.crypto_policy import (
+        CryptoPolicyVerifier,
+        TrustedCryptoPolicyKey,
+        TrustedTransportObserverKey,
+        verify_transport_observer_attestation,
+    )
+
+    go_vector_path = Path(__file__).parents[1] / "interop" / "go" / "testdata" / "crypto_transport_observer_attestation_v1.json"
+    policy_vector_path = Path(__file__).parents[1] / "interop" / "go" / "testdata" / "crypto_policy_v1.json"
+    go_vector = json.loads(go_vector_path.read_text())
+    policy_vector = json.loads(policy_vector_path.read_text())
+    policy_key = TrustedCryptoPolicyKey(
+        kid=policy_vector["kid"], algorithm=policy_vector["algorithm"],
+        issuer=policy_vector["issuer"], public_key_bytes=base64.urlsafe_b64decode(policy_vector["public_key_b64u"] + "=="),
+    )
+    policy_now = datetime.fromisoformat(policy_vector["now"])
+    policy = CryptoPolicyVerifier({policy_key.kid: policy_key}).verify(
+        policy_vector["compact_jws"], expected_tenant_id=policy_vector["tenant_id"],
+        expected_target_spiffe_id=policy_vector["target_spiffe_id"],
+        minimum_epoch=policy_vector["minimum_epoch"], now=policy_now,
+    )
+    observer_key = TrustedTransportObserverKey(
+        kid=go_vector["observer_kid"], tenant_id=policy_vector["tenant_id"], algorithm=go_vector["observer_algorithm"],
+        public_key_bytes=base64.urlsafe_b64decode(go_vector["observer_public_key_b64u"] + "=="),
+    )
+    attestation_now = datetime.fromisoformat(go_vector["now"]) + timedelta(seconds=5)
+    peer_expiry = datetime.fromisoformat(go_vector["peer_svid_expires_at"])
+
+    verified = verify_transport_observer_attestation(
+        go_vector["compact_jws"], policy=policy,
+        trusted_observer_keys={observer_key.kid: observer_key},
+        expected_connection_id=go_vector["expected_connection_id"],
+        expected_request_nonce=go_vector["expected_request_nonce"],
+        expected_request_digest=go_vector["expected_request_digest"],
+        peer_svid_expires_at=peer_expiry, now=attestation_now,
+    )
+
+    assert verified.negotiated_group == "X25519MLKEM768"
+    assert verified.peer_spiffe_id == policy_vector["target_spiffe_id"]
+    assert verified.observer_kid == go_vector["observer_kid"]
+
+
+def test_transport_observer_attestation_rejects_boolean_epoch_and_out_of_range_time(authority):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+    from ada_ledger.crypto_policy import (
+        TrustedTransportObserverKey,
+        verify_transport_observer_attestation,
+    )
+
+    policy_private, policy_trusted = authority
+    policy = _verify(_jws(_policy(), policy_private), policy_trusted)
+    observer_private = MLDSA65PrivateKey.generate()
+    observer_trusted = TrustedTransportObserverKey(
+        kid="observer-test-key-1", tenant_id=TENANT, algorithm="ML-DSA-65",
+        public_key_bytes=observer_private.public_key().public_bytes_raw(),
+    )
+    common = {
+        "policy": policy,
+        "trusted_observer_keys": {observer_trusted.kid: observer_trusted},
+        "expected_connection_id": "a" * 32,
+        "expected_request_nonce": "A1234567890123456789012345678901",
+        "expected_request_digest": "sha256:" + "c" * 64,
+        "peer_svid_expires_at": NOW + timedelta(hours=1),
+        "now": NOW + timedelta(seconds=5),
+    }
+    for payload in (
+        _transport_attestation_payload(policy, policy_epoch=True),
+        _transport_attestation_payload(policy, observed_at=datetime.max.replace(tzinfo=UTC)),
+    ):
+        token = _signed_transport_attestation(payload, observer_private)
+        with pytest.raises((CryptoPolicyDenied, CryptoPolicyValidationError)):
+            verify_transport_observer_attestation(token, **common)

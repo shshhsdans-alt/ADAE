@@ -38,6 +38,7 @@ PENDING_MIGRATION_MIRROR = {
     "20261203041900_atomic_v4_receipt_context.sql": "migrations/20261203041900_atomic_v4_receipt_context.sql",
     "20261202001000_revocation_authority_subject_binding.sql": "migrations/20261202001000_revocation_authority_subject_binding.sql",
     "20261210055000_adae_crypto_policy_state_v1.sql": "migrations/20261210055000_adae_crypto_policy_state_v1.sql",
+    "20261212050000_adae_transport_observer_nonce_v1.sql": "migrations/20261212050000_adae_transport_observer_nonce_v1.sql",
 }
 
 
@@ -72,3 +73,24 @@ def test_crypto_policy_migration_uses_restricted_rpc_and_no_direct_service_role_
     assert "GRANT EXECUTE ON FUNCTION public.ada_crypto_policy_register_trust_key_v1" in migration
     assert "GRANT EXECUTE ON FUNCTION public.ada_crypto_policy_append_v1" in migration
     assert "GRANT SELECT,INSERT,UPDATE ON TABLE public.ada_crypto_policy_trust_keys TO service_role" not in migration
+
+
+
+def test_transport_observer_nonce_migration_exposes_only_atomic_consume_rpc() -> None:
+    migration = (ROOT / "migrations/20261212050000_adae_transport_observer_nonce_v1.sql").read_text()
+    assert "ENABLE ROW LEVEL SECURITY" in migration
+    assert "FORCE ROW LEVEL SECURITY" in migration
+    assert "REVOKE ALL ON TABLE public.ada_transport_observer_nonces FROM PUBLIC, anon, authenticated, service_role" in migration
+    assert "ON CONFLICT (tenant_id,observer_kid,nonce) DO NOTHING" in migration
+    assert "FOR UPDATE SKIP LOCKED" in migration
+    assert "SECURITY DEFINER" in migration
+    assert "SET search_path = pg_catalog, public, pg_temp" in migration
+    assert "GRANT EXECUTE ON FUNCTION public.ada_transport_observer_consume_nonce_v1" in migration
+    assert "ada_transport_observer_register_key_v1" in migration
+    assert "ada_transport_observer_revoke_key_v1" in migration
+    assert "ada_transport_observer_trust_keys" in migration
+    assert "p_observer_key_sha256" in migration
+    assert "p_policy_epoch" in migration
+    assert "ada-crypto-policy" in migration
+    assert "p_policy_signer_public_key_bytes" in migration
+    assert "current_policy.signing_key_id IS DISTINCT FROM p_policy_signer_key_id" in migration

@@ -16,6 +16,7 @@ from .binding import (
     VerifiedTransportIdentityBinding,
 )
 from .canonical_json import canonicalize_json, sha256_json
+from .pq_tls_observation import VerifiedPQTLSObservation
 from .x509_svid import VerifiedSpiffeX509Svid
 
 try:
@@ -450,8 +451,8 @@ def create_adae_mcp_server(
             if not isinstance(state, Mapping):
                 raise TypeError("trusted ASGI request state is unavailable")
             peer = state.get("adae_verified_transport_peer")
-            if not isinstance(peer, VerifiedSpiffeX509Svid):
-                raise TypeError("live TLS peer certificate was not verified by the ADAE host")
+            if not isinstance(peer, (VerifiedSpiffeX509Svid, VerifiedPQTLSObservation)):
+                raise TypeError("live TLS peer certificate was not verified by the ADAE host or Go PQ proxy")
             connection_id = state.get("adae_transport_connection_id")
             if not isinstance(connection_id, str) or not connection_id:
                 raise ValueError("trusted transport connection identifier is unavailable")

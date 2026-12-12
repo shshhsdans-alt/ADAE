@@ -4,9 +4,9 @@ on:
   # Run on every target branch: milestone PRs are intentionally stacked and
   # must receive the same required validation as PRs targeting main.
   push:
-    branches: [main, milestone/audit-hardening-v1, milestone/0.21-integration-hardening-v1, milestone/0.22-open-conformance, milestone/0.23-independent-interoperability-assurance, milestone/0.24-release-assurance, milestone/0.25-multihost-revocation]
+    branches: [main, milestone/audit-hardening-v1, milestone/0.21-integration-hardening-v1, milestone/0.22-open-conformance, milestone/0.23-independent-interoperability-assurance, milestone/0.24-release-assurance, milestone/0.25-multihost-revocation, milestone/pqc-agent-crypto-change-control]
   pull_request:
-    branches: [main, milestone/audit-hardening-v1, milestone/0.21-integration-hardening-v1, milestone/0.22-open-conformance, milestone/0.23-independent-interoperability-assurance, milestone/0.24-release-assurance, milestone/0.25-multihost-revocation]
+    branches: [main, milestone/audit-hardening-v1, milestone/0.21-integration-hardening-v1, milestone/0.22-open-conformance, milestone/0.23-independent-interoperability-assurance, milestone/0.24-release-assurance, milestone/0.25-multihost-revocation, milestone/pqc-agent-crypto-change-control]
   workflow_dispatch:
 
 permissions:
@@ -147,7 +147,8 @@ jobs:
             tests/test_provenance.py \
             tests/test_verify_evidence_cli.py \
             tests/test_conformance.py \
-            tests/test_crypto_policy_postgres.py
+            tests/test_crypto_policy_postgres.py \
+            tests/test_transport_observer_nonce_postgres.py
 
       - name: Verify encrypted PostgreSQL PITR with disposable containers
         run: python scripts/run_postgres_pitr_drill.py --json-out build/recovery/postgres-pitr-drill.json
@@ -183,7 +184,7 @@ jobs:
       - name: Set up Go for the independent delegation verifier
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: interop/go/go.sum
 
@@ -561,7 +562,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         if: matrix.proof == 'depth'
         with:
-          go-version: "1.26.11"
+          go-version: "1.27.5"
           cache-dependency-path: interop/go/go.sum
       - name: Install pinned proof dependencies
         run: |
@@ -610,3 +611,48 @@ jobs:
           name: adae-ledger-proof-${{ matrix.proof }}-${{ github.sha }}
           path: build/ledger-proof/${{ matrix.proof }}.json
           if-no-files-found: error
+
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Match Git object format to the repository
+        run: git config --global init.defaultObjectFormat sha256
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go for source and test analysis
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.12"
+          cache-dependency-path: interop/go/go.sum
+      - name: Install pinned govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Scan Go source and tests for reachable vulnerabilities
+        working-directory: interop/go
+        run: govulncheck -test ./...
+      - name: Set up patched Go toolchain for production binary scanning
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: interop/go/go.sum
+      - name: Build Go 1.27.5 production binaries
+        working-directory: interop/go
+        run: |
+          mkdir -p build/go-audit
+          go build -o build/go-audit/adae-verify ./cmd/adae-verify
+          go build -o build/go-audit/adae-spire-cross-layer ./cmd/adae-spire-cross-layer
+          go build -o build/go-audit/adae-pq-tls-proxy ./cmd/adae-pq-tls-proxy
+      - name: Scan Go 1.27.5 production binaries
+        working-directory: interop/go
+        run: |
+          govulncheck -mode=binary build/go-audit/adae-verify
+          govulncheck -mode=binary build/go-audit/adae-spire-cross-layer
+          govulncheck -mode=binary build/go-audit/adae-pq-tls-proxy

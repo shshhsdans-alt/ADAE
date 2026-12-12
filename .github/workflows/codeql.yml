@@ -2,9 +2,9 @@ name: CodeQL
 
 on:
   push:
-    branches: [main]
+    branches: [main, milestone/pqc-agent-crypto-change-control]
   pull_request:
-    branches: [main]
+    branches: [main, milestone/pqc-agent-crypto-change-control]
   workflow_dispatch:
   schedule:
     - cron: "27 4 * * 1"

@@ -492,3 +492,50 @@ def test_static_mtls_rejects_required_crl_without_distribution_source(tmp_path):
     }
     with pytest.raises(HostStartupError, match="requires SPIRE-managed"):
         _load_host_mtls_config(environ)
+
+
+def test_private_host_unix_socket_is_mode_0600_and_removed_by_inode(tmp_path):
+    import stat
+
+    import uvicorn
+
+    from ada_ledger.host import (
+        HostStartupError,
+        _bind_private_host_unix_socket,
+        _remove_private_host_unix_socket,
+    )
+
+    socket_path = tmp_path / "private" / "adae.sock"
+    socket_path.parent.mkdir(mode=0o700)
+    listener, device, inode = _bind_private_host_unix_socket(socket_path)
+    try:
+        info = socket_path.lstat()
+        assert stat.S_ISSOCK(info.st_mode)
+        assert stat.S_IMODE(info.st_mode) == 0o600
+        assert (info.st_dev, info.st_ino) == (device, inode)
+        with pytest.raises(HostStartupError, match="already exists"):
+            _bind_private_host_unix_socket(socket_path)
+        config = uvicorn.Config(lambda scope, receive, send: None, fd=listener.fileno(), log_config=None)
+        duplicate = config.bind_socket()
+        try:
+            after_uvicorn_bind = socket_path.lstat()
+            assert stat.S_IMODE(after_uvicorn_bind.st_mode) == 0o600
+            assert duplicate.getsockname() == str(socket_path)
+        finally:
+            duplicate.close()
+    finally:
+        listener.close()
+        _remove_private_host_unix_socket(socket_path, device, inode)
+    assert not socket_path.exists()
+
+
+def test_private_host_unix_socket_rejects_symlinked_parent(tmp_path):
+    from ada_ledger.host import HostStartupError, _bind_private_host_unix_socket
+
+    real_directory = tmp_path / "real"
+    real_directory.mkdir(mode=0o700)
+    linked_directory = tmp_path / "linked"
+    linked_directory.symlink_to(real_directory, target_is_directory=True)
+
+    with pytest.raises(HostStartupError, match="canonical, service-owned, private"):
+        _bind_private_host_unix_socket(linked_directory / "adae.sock")

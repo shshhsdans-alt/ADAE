@@ -722,3 +722,57 @@ async def test_anycorn_http2_revocation_denies_streams_on_same_socket(tmp_path: 
     finally:
         stopped.set()
         await asyncio.wait_for(serving, timeout=10)
+
+
+def test_independent_go_peer_chain_verification_uses_pinned_bundle(tmp_path: Path):
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    pki = Pki(tmp_path)
+    certificate = x509.load_pem_x509_certificate(pki.client_cert.read_bytes())
+    verifier = SpiffeX509SvidVerifier(
+        trust_bundle_pem=pki.root_pem,
+        trust_domain=TRUST_DOMAIN,
+        allowed_spiffe_ids=(SPIFFE_ID,),
+    )
+
+    verified = verifier.verify_peer_certificate_chain_der((certificate.public_bytes(Encoding.DER),))
+
+    assert verified.spiffe_id.value == SPIFFE_ID
+    assert verified.sha256_fingerprint == certificate.fingerprint(hashes.SHA256()).hex()
+
+
+def test_independent_go_peer_chain_verification_rejects_crl_revoked_certificate(tmp_path: Path):
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    pki = Pki(tmp_path)
+    certificate = x509.load_pem_x509_certificate(pki.client_cert.read_bytes())
+    now = datetime.now(UTC)
+    revoked = (
+        x509.RevokedCertificateBuilder()
+        .serial_number(certificate.serial_number)
+        .revocation_date((now - timedelta(minutes=1)).replace(tzinfo=None))
+        .build()
+    )
+    crl = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(pki.root.subject)
+        .last_update((now - timedelta(minutes=1)).replace(tzinfo=None))
+        .next_update((now + timedelta(hours=1)).replace(tzinfo=None))
+        .add_revoked_certificate(revoked)
+        .add_extension(x509.CRLNumber(1), critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(pki.root_key.public_key()),
+            critical=False,
+        )
+        .sign(pki.root_key, hashes.SHA256())
+    )
+    verifier = SpiffeX509SvidVerifier(
+        trust_bundle_pem=pki.root_pem,
+        trust_domain=TRUST_DOMAIN,
+        allowed_spiffe_ids=(SPIFFE_ID,),
+        crls=(crl,),
+        require_crl=True,
+    )
+
+    with pytest.raises(SpiffeX509SvidError, match="revoked"):
+        verifier.verify_peer_certificate_chain_der((certificate.public_bytes(Encoding.DER),))

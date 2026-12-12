@@ -2,9 +2,9 @@ name: ADAE conformance & red-team
 
 on:
   push:
-    branches: [main, hardening/v1-core]
+    branches: [main, hardening/v1-core, milestone/pqc-agent-crypto-change-control]
   pull_request:
-    branches: [main, hardening/v1-core]
+    branches: [main, hardening/v1-core, milestone/pqc-agent-crypto-change-control]
   workflow_dispatch:
 
 permissions:

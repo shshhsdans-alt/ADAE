@@ -7,6 +7,7 @@ import inspect
 import logging
 import os
 import secrets
+import socket
 import ssl
 import stat
 from collections.abc import Awaitable, Callable
@@ -23,6 +24,7 @@ from .connection_guard import (
 )
 from .host_runtime import ProductionHostRuntime
 from .interop import parse_spiffe_id
+from .pq_tls_observation import PQTLSObservationError, PQTLSObservationVerifier
 from .x509_crl import PemFileX509CrlProvider
 from .x509_svid import SpiffeX509SvidError, SpiffeX509SvidVerifier
 from .x509_tls_rotation import ReloadableSpiffeTlsContext, SpiffeTlsRouterConfigMixin
@@ -186,6 +188,59 @@ def _load_host_mtls_config(environ: dict[str, str] | os._Environ[str] | None = N
     )
 
 
+def _bind_private_host_unix_socket(socket_path: Path) -> tuple[socket.socket, int, int]:
+    """Bind the local Go-proxy hop with owner-only socket permissions."""
+    if not socket_path.is_absolute():
+        raise HostStartupError("ADAE_HOST_UNIX_SOCKET must be an absolute path")
+    parent = socket_path.parent
+    try:
+        parent_info = parent.lstat()
+        resolved_parent = parent.resolve(strict=True)
+        if (
+            not stat.S_ISDIR(parent_info.st_mode)
+            or resolved_parent != parent
+            or parent_info.st_uid != os.geteuid()
+            or parent_info.st_mode & 0o077
+            or parent_info.st_mode & 0o300 != 0o300
+        ):
+            raise HostStartupError("ASGI Unix-socket directory must be canonical, service-owned, private and writable only by the service user")
+        if socket_path.exists() or socket_path.is_symlink():
+            raise HostStartupError("ASGI Unix-socket path already exists; remove only a confirmed stale socket before startup")
+    except OSError as exc:
+        raise HostStartupError("ASGI Unix-socket directory is unavailable") from exc
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    created_identity: tuple[int, int] | None = None
+    try:
+        listener.bind(str(socket_path))
+        created_info = socket_path.lstat()
+        created_identity = (created_info.st_dev, created_info.st_ino)
+        os.chmod(socket_path, 0o600)
+        listener.listen(2048)
+        socket_info = socket_path.lstat()
+        if (
+            not stat.S_ISSOCK(socket_info.st_mode)
+            or stat.S_IMODE(socket_info.st_mode) != 0o600
+            or (socket_info.st_dev, socket_info.st_ino) != created_identity
+        ):
+            raise HostStartupError("ASGI Unix socket did not retain owner-only permissions and identity")
+        return listener, socket_info.st_dev, socket_info.st_ino
+    except Exception:
+        listener.close()
+        if created_identity is not None:
+            _remove_private_host_unix_socket(socket_path, *created_identity)
+        raise
+
+
+def _remove_private_host_unix_socket(socket_path: Path, device: int, inode: int) -> None:
+    """Remove only the exact socket inode created by this host process."""
+    try:
+        current = socket_path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISSOCK(current.st_mode) and current.st_dev == device and current.st_ino == inode:
+        socket_path.unlink()
+
+
 def load_runtime_factory(specification: str) -> RuntimeFactory:
     """Load a trusted deployment-owned module:function runtime factory."""
     if not isinstance(specification, str) or specification.count(":") != 1:
@@ -227,6 +282,8 @@ class ManagedRuntimeASGI:
         x509_crl_file: str | None = None,
         require_connection_revocation_guard: bool = False,
         require_revocation_epoch_header: bool = False,
+        pq_tls_observation_verifier: PQTLSObservationVerifier | None = None,
+        require_pq_tls_observation: bool = False,
     ) -> None:
         if not callable(runtime_factory):
             raise TypeError("runtime_factory must be callable")
@@ -238,6 +295,15 @@ class ManagedRuntimeASGI:
         if not isinstance(require_cross_layer_binding, bool):
             raise TypeError("require_cross_layer_binding must be boolean")
         self._require_cross_layer_binding = require_cross_layer_binding
+        if not isinstance(require_pq_tls_observation, bool):
+            raise TypeError("require_pq_tls_observation must be boolean")
+        if require_pq_tls_observation and (
+            pq_tls_observation_verifier is None
+            or not pq_tls_observation_verifier.requires_peer_chain_verification
+        ):
+            raise ValueError("required PQ TLS observations need an independently verifying SPIFFE peer-chain verifier")
+        self._pq_tls_observation_verifier = pq_tls_observation_verifier
+        self._require_pq_tls_observation = require_pq_tls_observation
         self._x509_server_spiffe_id = x509_server_spiffe_id
         self._x509_server_name = x509_server_name
         self._x509_trust_domain = x509_trust_domain
@@ -248,8 +314,13 @@ class ManagedRuntimeASGI:
             raise TypeError("connection revocation guard settings must be booleans")
         if require_revocation_epoch_header and not require_connection_revocation_guard:
             raise ValueError("revocation epoch header enforcement requires the connection revocation guard")
-        if require_connection_revocation_guard and self._transport_peer_verifier is None and self._x509_server_spiffe_id is None:
-            raise ValueError("connection revocation guard requires verified mTLS transport identity")
+        if (
+            require_connection_revocation_guard
+            and self._transport_peer_verifier is None
+            and self._x509_server_spiffe_id is None
+            and self._pq_tls_observation_verifier is None
+        ):
+            raise ValueError("connection revocation guard requires verified mTLS or Go PQ TLS transport identity")
         self._require_connection_revocation_guard = require_connection_revocation_guard
         self._require_revocation_epoch_header = require_revocation_epoch_header
         self._connection_guard: RevocationConnectionGuard | None = None
@@ -319,6 +390,9 @@ class ManagedRuntimeASGI:
         if scope_type == "lifespan":
             await self._run_lifespan(scope, receive, send)
             return
+        if scope_type == "websocket" and self._require_pq_tls_observation:
+            await send({"type": "websocket.close", "code": 1008, "reason": "PQ TLS bridge supports HTTP requests only"})
+            return
         if scope_type == "http":
             path = scope.get("path", "")
             method = scope.get("method", "GET")
@@ -333,6 +407,27 @@ class ManagedRuntimeASGI:
                 ready = await runtime.ledger.health_check()
                 await self._respond(send, 200 if ready else 503, b"ready" if ready else b"not ready")
                 return
+            if self._require_pq_tls_observation:
+                verifier = self._pq_tls_observation_verifier
+                if verifier is None:
+                    await self._respond(send, 503, b"PQ TLS transport verifier unavailable")
+                    return
+                try:
+                    observation, replay_receive = await verifier.verify_asgi_request(
+                        scope,
+                        receive,
+                        nonce_consumer=self._consume_pq_tls_nonce,
+                    )
+                    state = scope.setdefault("state", {})
+                    if not isinstance(state, dict):
+                        raise PQTLSObservationError("ASGI request state is unavailable")
+                    state["adae_pq_tls_observation"] = observation
+                    state["adae_verified_transport_peer"] = observation
+                    state["adae_transport_connection_id"] = observation.connection_id
+                    receive = replay_receive
+                except PQTLSObservationError:
+                    await self._respond(send, 403, b"authenticated PQ TLS transport required")
+                    return
             if self._edge_secret is not None:
                 edge_headers = [
                     value for name, value in scope.get("headers", [])
@@ -364,6 +459,9 @@ class ManagedRuntimeASGI:
                         or len(server_endpoint) < 2
                     ):
                         raise SpiffeX509SvidError("live TLS socket endpoints are unavailable")
+                    observation = state.get("adae_pq_tls_observation")
+                    if observation is not None and observation.peer_spiffe_id != verified_peer.spiffe_id.value:
+                        raise SpiffeX509SvidError("Go PQ TLS observation and ASGI TLS peer identities disagree")
                     state["adae_verified_transport_peer"] = verified_peer
                     state["adae_transport_connection_id"] = sha256_json({
                         "client": [str(client_endpoint[0]), int(client_endpoint[1])],
@@ -387,6 +485,40 @@ class ManagedRuntimeASGI:
                 await runtime.app(scope, receive, send)
             return
         raise RuntimeError(f"unsupported ASGI scope type: {scope_type!r}")
+
+    async def _consume_pq_tls_nonce(
+        self,
+        *,
+        tenant_id: str,
+        observer_kid: str,
+        observer_key_sha256: str,
+        target_spiffe_id: str,
+        policy_epoch: int,
+        policy_digest: str,
+        policy_signer_key_id: str,
+        policy_signer_algorithm: str,
+        policy_signer_public_key_bytes: bytes,
+        nonce: str,
+        expires_at: Any,
+    ) -> bool:
+        runtime = self._runtime
+        ledger = getattr(runtime, "ledger", None) if runtime is not None else None
+        consumer = getattr(ledger, "consume_transport_observer_nonce", None)
+        if not callable(consumer):
+            raise HostStartupError("durable observer nonce storage is unavailable")
+        return await consumer(
+            tenant_id=tenant_id,
+            observer_kid=observer_kid,
+            observer_key_sha256=observer_key_sha256,
+            target_spiffe_id=target_spiffe_id,
+            policy_epoch=policy_epoch,
+            policy_digest=policy_digest,
+            policy_signer_key_id=policy_signer_key_id,
+            policy_signer_algorithm=policy_signer_algorithm,
+            policy_signer_public_key_bytes=policy_signer_public_key_bytes,
+            nonce=nonce,
+            expires_at=expires_at,
+        )
 
     @staticmethod
     async def _respond(send: Any, status: int, body: bytes) -> None:
@@ -436,16 +568,25 @@ class ManagedRuntimeASGI:
                         self._tls_rotation = rotation
                         self._transport_peer_verifier = rotation.peer_verifier
                     if self._require_cross_layer_binding:
-                        if self._transport_peer_verifier is None:
-                            raise HostStartupError("cross-layer runtime requires a live mTLS transport verifier")
+                        transport_verifier = self._transport_peer_verifier or self._pq_tls_observation_verifier
+                        if transport_verifier is None:
+                            raise HostStartupError("cross-layer runtime requires a live mTLS or Go PQ TLS transport verifier")
                         cross_layer = getattr(runtime, "cross_layer_verifier", None)
                         if cross_layer is None:
                             raise HostStartupError("cross-layer runtime factory did not install a trusted binding verifier")
-                        if getattr(cross_layer, "trust_domain", None) != self._transport_peer_verifier.trust_domain:
-                            raise HostStartupError("cross-layer and mTLS transport trust domains do not match")
+                        if getattr(cross_layer, "trust_domain", None) != transport_verifier.trust_domain:
+                            raise HostStartupError("cross-layer and authenticated transport trust domains do not match")
                         relay_peers = set(getattr(cross_layer, "relay_policy", {}))
-                        if not relay_peers or not relay_peers.issubset(self._transport_peer_verifier.allowed_spiffe_ids):
-                            raise HostStartupError("mTLS certificate allowlist does not cover the configured relay policy peers")
+                        if not relay_peers or not relay_peers.issubset(transport_verifier.allowed_spiffe_ids):
+                            raise HostStartupError("authenticated transport allowlist does not cover the configured relay policy peers")
+                    if (
+                        self._pq_tls_observation_verifier is not None
+                        and self._pq_tls_observation_verifier.requires_persistent_replay
+                        and not callable(getattr(runtime_ledger, "consume_transport_observer_nonce", None))
+                    ):
+                        raise HostStartupError(
+                            "signed PQ TLS observation mode requires the durable PostgreSQL observer nonce RPC"
+                        )
                     if self._require_connection_revocation_guard:
                         required_ledger_methods = (
                             "get_effective_revoked_subjects",
@@ -540,17 +681,33 @@ def create_host_app_from_env() -> ManagedRuntimeASGI:
     if edge_auth_required == "true" and (edge_secret is None or not edge_secret.isascii() or len(edge_secret) < 32):
         raise HostStartupError("ADAE_EDGE_SHARED_SECRET must contain at least 32 ASCII characters when edge authorization is required")
     mtls = _load_host_mtls_config()
+    pq_observation_required_value = os.environ.get("ADAE_REQUIRE_PQ_TLS_OBSERVATION", "false").lower()
+    if pq_observation_required_value not in {"true", "false", "1", "0", "yes", "no"}:
+        raise HostStartupError("ADAE_REQUIRE_PQ_TLS_OBSERVATION must be true or false")
+    pq_observation_required = pq_observation_required_value in {"true", "1", "yes"}
+    try:
+        pq_observation_verifier = PQTLSObservationVerifier.from_env() if pq_observation_required else None
+    except (OSError, TypeError, ValueError) as exc:
+        raise HostStartupError("trusted Go PQ TLS observation configuration is invalid") from exc
+    if pq_observation_required and (
+        pq_observation_verifier is None
+        or not pq_observation_verifier.requires_signed_attestation
+        or not pq_observation_verifier.requires_persistent_replay
+    ):
+        raise HostStartupError(
+            "ADAE_REQUIRE_PQ_TLS_OBSERVATION requires independently signed observer attestations and durable replay storage"
+        )
     cross_layer_required = os.environ.get("ADAE_REQUIRE_CROSS_LAYER_BINDING", "false").lower()
     if cross_layer_required not in {"true", "false", "1", "0", "yes", "no"}:
         raise HostStartupError("ADAE_REQUIRE_CROSS_LAYER_BINDING must be true or false")
-    if cross_layer_required in {"true", "1", "yes"} and mtls is None:
-        raise HostStartupError("cross-layer identity enforcement requires ADAE_REQUIRE_MTLS=true")
+    if cross_layer_required in {"true", "1", "yes"} and mtls is None and pq_observation_verifier is None:
+        raise HostStartupError("cross-layer identity enforcement requires ADAE_REQUIRE_MTLS=true or trusted Go PQ TLS observations")
     connection_guard_value = os.environ.get("ADAE_REQUIRE_CONNECTION_REVOCATION_GUARD", "false").lower()
     if connection_guard_value not in {"true", "false", "1", "0", "yes", "no"}:
         raise HostStartupError("ADAE_REQUIRE_CONNECTION_REVOCATION_GUARD must be true or false")
     connection_guard_enabled = connection_guard_value in {"true", "1", "yes"}
-    if connection_guard_enabled and mtls is None:
-        raise HostStartupError("connection revocation guard requires ADAE_REQUIRE_MTLS=true")
+    if connection_guard_enabled and mtls is None and pq_observation_verifier is None:
+        raise HostStartupError("connection revocation guard requires ADAE_REQUIRE_MTLS=true or trusted Go PQ TLS observations")
     epoch_header_value = os.environ.get("ADAE_REQUIRE_REVOCATION_EPOCH_HEADER", "false").lower()
     if epoch_header_value not in {"true", "false", "1", "0", "yes", "no"}:
         raise HostStartupError("ADAE_REQUIRE_REVOCATION_EPOCH_HEADER must be true or false")
@@ -570,6 +727,8 @@ def create_host_app_from_env() -> ManagedRuntimeASGI:
         x509_crl_file=(mtls.crl_file if mtls and mtls.rotation_enabled else None),
         require_connection_revocation_guard=connection_guard_enabled,
         require_revocation_epoch_header=epoch_header_required,
+        pq_tls_observation_verifier=pq_observation_verifier,
+        require_pq_tls_observation=pq_observation_required,
     )
 
 
@@ -588,7 +747,31 @@ def main() -> None:
         raise HostStartupError("PORT must be between 1 and 65535")
     app = create_host_app_from_env()
     mtls = _load_host_mtls_config()
+    pq_required = os.environ.get("ADAE_REQUIRE_PQ_TLS_OBSERVATION", "false").lower() in {"true", "1", "yes"}
     host = os.environ.get("HOST", "0.0.0.0")
+    if pq_required and mtls is not None:
+        raise HostStartupError("use one TLS terminator: disable direct ADAE mTLS when the Go PQ proxy is enabled")
+    if pq_required:
+        socket_value = os.environ.get("ADAE_HOST_UNIX_SOCKET", "")
+        if not socket_value:
+            raise HostStartupError("ADAE_HOST_UNIX_SOCKET must be an absolute path when Go PQ TLS observations are required")
+        socket_path = Path(socket_value)
+        listener, socket_device, socket_inode = _bind_private_host_unix_socket(socket_path)
+        try:
+            # Passing an already-bound fd avoids Uvicorn's path-based UDS
+            # helper, which chmods sockets to 0666 regardless of the umask.
+            uvicorn.run(
+                app,
+                fd=listener.fileno(),
+                lifespan="on",
+                proxy_headers=False,
+                access_log=False,
+                h11_max_incomplete_event_size=64 * 1024,
+            )
+        finally:
+            listener.close()
+            _remove_private_host_unix_socket(socket_path, socket_device, socket_inode)
+        return
     if mtls is not None:
         try:
             import anyio
